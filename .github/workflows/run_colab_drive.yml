@@ -267,7 +267,7 @@ jobs:
                           if drive_state == "RUNNING" and outcome == "success":
                               # 5h baton relay handoff still running on next hop; do not notify yet
                               raise SystemExit(0)
-                          if drive_state in ("DONE", "FAILED", "VM_LOST", "SAVED_AND_KILLED"):
+                          if drive_state in ("DONE", "FAILED", "ABORTED", "VM_LOST", "SAVED_AND_KILLED"):
                               status = drive_state
                   except SystemExit:
                       raise
@@ -275,8 +275,10 @@ jobs:
                       pass
 
           now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-          subject = f"[COLAB_JOB_EVENT] {folder or action} | cells={cells} | {status}"
+          project = (folder or "").strip("/").split("/")[-1] or action
+          subject = f"[COLAB_JOB_EVENT] [{project}] cells={cells} | {status}"
           body = "\n".join([
+              f"project: {project}",
               f"action: {action}",
               f"status: {status}",
               f"drive_folder: {folder}",
