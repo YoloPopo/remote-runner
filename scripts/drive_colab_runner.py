@@ -1,18 +1,18 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.5.2 — Silent Logs + Non-Overwriting History + 5h Baton Relay).
+Universal Attached Colab Runner for GitHub Actions (v3.6.0 — Persistent Kernel + Silent Logs + Non-Overwriting History + 5h Baton Relay).
 
-Fixes over v3.5:
-- Non-overwriting Drive log history:
-    - Host launch logs archive to `_colab_runner/logs/<UTC_TS>_<run_id>_<action>_<gh_run_id>.log`
-      (plus `latest_launch.log` pointer for quick inspection).
-    - VM logs & audits archive to `<project>/logs/history/vm_run_<run_id>.log` and
-      `<project>/logs/history/cell_audit_<run_id>.json` (plus `vm_run.log` & `cell_audit.json` pointers).
-- Zero-gap relay overlap fix:
-    - Action #1 dispatches Action #2 (`action=RELAY`) 90s BEFORE `handoff_sec` so Action #2 finishes
-      booting and opens its overlapping WebSocket BEFORE Action #1 disconnects.
-    - Action #2 writes `ACKED` ONLY AFTER its `colab exec` WebSocket actually starts executing on the VM.
-- Proper `cell_timeout_sec = 0` -> `timeout=None` (unlimited) in nbclient.
-- Reads all timers live from `Colab_Job_Queue` -> `Config` tab via rclone + stdlib XML/zipfile.
+Upgrades in v3.6.0 over v3.5.2:
+- Persistent Jupyter kernel across separate RUN jobs on the same warm VM:
+    - Spawns a project-scoped detached `ipykernel_launcher` (`/tmp/persistent_kernel_<project>.json`)
+      with `%autoreload 2` enabled so in-memory Python variables, loaded datasets, and GPU tensors
+      persist across single-cell runs while Drive-synced `.py` edits reload automatically.
+    - Supports explicit `RESET:` prefix in `cells` (e.g. `RESET:1` or `RESET:1,3`) whenever you want
+      a fresh kernel without killing the VM.
+    - Disconnects only the ZMQ client channels on exit (`stop_channels()`), keeping the kernel alive
+      in RAM/VRAM until `KILL` / `SAVE_AND_KILL` / idle timeout.
+- Always ensures `/content/.rclone.conf` is uploaded on RUN (fixes warm-VM reuse after `RELAY_TEST`).
+- Keeps all v3.5.2 features: silent public stdout, non-overwriting Drive log archives, zero-gap
+  5h baton relay overlap, `cell_timeout_sec = 0` -> unlimited, and live `Colab_Job_Queue!Config` sync.
 """
 
 import datetime
@@ -199,7 +199,6 @@ def push_launch_log_now():
             ["rclone", "copyto", LAUNCH_LOG_PATH, "gdrive:_colab_runner/latest_launch.log"],
             check=False,
         )
-        # Non-overwriting archive keyed by boot UTC timestamp + run_id + action + gh_run_id
         archive_name = f"{BOOT_TS}_{RUN_ID}_{ACTION}_{GITHUB_RUN_ID}.log"
         subprocess.run(
             ["rclone", "copyto", LAUNCH_LOG_PATH, f"gdrive:_colab_runner/logs/{archive_name}"],
@@ -427,7 +426,6 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
     assert proc.stdout is not None
     for line in proc.stdout:
         print(line, end="", flush=True)
-        # Post ACKED to Drive ONLY after this hop's WebSocket actually executed on the VM
         if ack_token and not ack_posted and f"[RELAY_SOCKET_ACK] token={ack_token}" in line:
             ack_posted = True
             write_relay_state({
@@ -480,11 +478,20 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
         sys.exit(rc)
 
 
-def parse_cells_spec(spec: str, total_code_cells: int) -> list[int]:
-    if not spec or spec.lower() == "all":
-        return list(range(1, total_code_cells + 1))
+def parse_cells_spec(spec: str, total_code_cells: int) -> tuple[list[int], bool]:
+    raw = (spec or "").strip()
+    reset_kernel = False
+    if raw.upper().startswith("RESET"):
+        reset_kernel = True
+        if ":" in raw:
+            raw = raw.split(":", 1)[1].strip()
+        else:
+            return [], True
+
+    if not raw or raw.lower() == "all":
+        return list(range(1, total_code_cells + 1)), reset_kernel
     selected = set()
-    for part in spec.split(","):
+    for part in raw.split(","):
         part = part.strip()
         if not part:
             continue
@@ -497,14 +504,14 @@ def parse_cells_spec(spec: str, total_code_cells: int) -> list[int]:
             idx = int(part)
             if 1 <= idx <= total_code_cells:
                 selected.add(idx)
-    return sorted(selected)
+    return sorted(selected), reset_kernel
 
 
-def prepare_filtered_notebook(nb_in: str, nb_run: str, cells_spec: str) -> list[int]:
+def prepare_filtered_notebook(nb_in: str, nb_run: str, cells_spec: str) -> tuple[list[int], bool]:
     with open(nb_in, "r", encoding="utf-8") as f:
         nb = json.load(f)
     code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
-    selected = parse_cells_spec(cells_spec, len(code_cells))
+    selected, reset_kernel = parse_cells_spec(cells_spec, len(code_cells))
     selected_set = set(selected)
 
     new_cells = []
@@ -524,11 +531,11 @@ def prepare_filtered_notebook(nb_in: str, nb_run: str, cells_spec: str) -> list[
     out_nb["cells"] = new_cells
     with open(nb_run, "w", encoding="utf-8") as f:
         json.dump(out_nb, f, indent=1)
-    print(f"[PREP] Selected {len(selected)}/{len(code_cells)} code cells ({cells_spec}) -> {nb_run}", flush=True)
-    return selected
+    print(f"[PREP] Selected {len(selected)}/{len(code_cells)} code cells ({cells_spec}, reset_kernel={reset_kernel}) -> {nb_run}", flush=True)
+    return selected, reset_kernel
 
 
-def build_vm_exec_script(selected_cells: list[int], is_fresh_vm: bool) -> str:
+def build_vm_exec_script(selected_cells: list[int], is_fresh_vm: bool, reset_kernel: bool = False) -> str:
     stem = NOTEBOOK_NAME.removesuffix(".ipynb")
     sync_all = SYNC_SUBFOLDERS_RAW.upper() == "ALL"
     subfolders = [] if sync_all else [s.strip() for s in SYNC_SUBFOLDERS_RAW.split(",") if s.strip()]
@@ -550,12 +557,15 @@ def build_vm_exec_script(selected_cells: list[int], is_fresh_vm: bool) -> str:
         "sync_interval_sec": SYNC_INTERVAL_SEC,
         "snapshot_interval_sec": SNAPSHOT_INTERVAL_SEC,
         "is_fresh_vm": is_fresh_vm,
+        "reset_kernel": reset_kernel,
     }
 
     return f'''import base64
 import datetime
 import json
 import os
+import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -574,10 +584,23 @@ PLOTS_DIR = "/tmp/extracted_plots"
 AUDIT_FILE = "/tmp/cell_audit.json"
 STATUS_FILE = "/tmp/run_status.json"
 
+PROJECT_SLUG = re.sub(r"[^a-zA-Z0-9_.-]+", "_", CFG["drive_folder"]).strip("_") or "default"
+KERNEL_CONN_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.json"
+KERNEL_PID_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.pid"
+KERNEL_LOG_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.log"
+
 STOP_EVENT = threading.Event()
 PUSH_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
 CURRENT_REASON = "Initializing"
+
+
+class PersistentCellError(RuntimeError):
+    pass
+
+
+class PersistentDeadKernelError(RuntimeError):
+    pass
 
 
 def utc_now():
@@ -592,6 +615,244 @@ def log(msg):
                 lf.write(line + "\\n")
         except Exception:
             pass
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def _read_kernel_pid():
+    if not os.path.exists(KERNEL_PID_FILE):
+        return None
+    try:
+        return int(open(KERNEL_PID_FILE, "r", encoding="utf-8").read().strip())
+    except Exception:
+        return None
+
+
+def kill_persistent_kernel():
+    pid = _read_kernel_pid()
+    if pid and _pid_alive(pid):
+        log(f"[KERNEL RESET] Stopping persistent kernel pid={{pid}}...")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        for _ in range(10):
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.5)
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+    for p in (KERNEL_PID_FILE, KERNEL_CONN_FILE):
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+def _run_silent_code(kc, code, timeout_sec=30):
+    msg_id = kc.execute(code, store_history=False, allow_stdin=False)
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        try:
+            msg = kc.get_iopub_msg(timeout=1.0)
+        except queue.Empty:
+            continue
+        if msg.get("parent_header", {{}}).get("msg_id") != msg_id:
+            continue
+        if msg.get("msg_type") == "status" and msg.get("content", {{}}).get("execution_state") == "idle":
+            break
+    try:
+        while True:
+            reply = kc.get_shell_msg(timeout=5.0)
+            if reply.get("parent_header", {{}}).get("msg_id") == msg_id:
+                break
+    except Exception:
+        pass
+
+
+def ensure_persistent_kernel(BlockingKernelClient, root, reset=False):
+    if reset:
+        kill_persistent_kernel()
+
+    pid = _read_kernel_pid()
+    if pid and _pid_alive(pid) and os.path.exists(KERNEL_CONN_FILE):
+        kc = BlockingKernelClient()
+        try:
+            kc.load_connection_file(KERNEL_CONN_FILE)
+            kc.start_channels()
+            kc.wait_for_ready(timeout=20)
+            # Ensure cwd stays at project root if Drive folder exists
+            _run_silent_code(kc, f"import os; os.chdir({{root!r}})", timeout_sec=15)
+            log(f"[KERNEL REUSED] Connected to persistent kernel pid={{pid}} (RAM/VRAM state preserved)")
+            return kc, pid
+        except Exception as e:
+            log(f"[KERNEL REUSE WARN] Existing kernel pid={{pid}} unresponsive ({{e}}); restarting...")
+            try:
+                kc.stop_channels()
+            except Exception:
+                pass
+            kill_persistent_kernel()
+
+    kill_persistent_kernel()
+    env = os.environ.copy()
+    env["PYTHONPATH"] = root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["TQDM_DISABLE"] = "1"
+    with open(KERNEL_LOG_FILE, "a", encoding="utf-8") as klf:
+        klf.write(f"\\n[{{utc_now()}}] Booting persistent ipykernel for {{CFG['drive_folder']}}\\n")
+        p = subprocess.Popen(
+            [sys.executable, "-m", "ipykernel_launcher", "-f", KERNEL_CONN_FILE],
+            cwd=root,
+            env=env,
+            stdout=klf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    with open(KERNEL_PID_FILE, "w", encoding="utf-8") as pf:
+        pf.write(str(p.pid))
+
+    conn_ready = False
+    for _ in range(60):
+        if not _pid_alive(p.pid):
+            raise PersistentDeadKernelError("Persistent ipykernel exited during startup; check " + KERNEL_LOG_FILE)
+        if os.path.exists(KERNEL_CONN_FILE) and os.path.getsize(KERNEL_CONN_FILE) > 20:
+            try:
+                with open(KERNEL_CONN_FILE, "r", encoding="utf-8") as cf:
+                    json.load(cf)
+                conn_ready = True
+                break
+            except Exception:
+                pass
+        time.sleep(0.5)
+    if not conn_ready:
+        raise PersistentDeadKernelError("Timed out waiting for persistent kernel connection file")
+
+    kc = BlockingKernelClient()
+    kc.load_connection_file(KERNEL_CONN_FILE)
+    kc.start_channels()
+    kc.wait_for_ready(timeout=60)
+    # Enable autoreload so Drive-synced .py fixes reload automatically without losing RAM state
+    _run_silent_code(
+        kc,
+        "import os\\n"
+        f"os.chdir({{root!r}})\\n"
+        "try:\\n"
+        "    get_ipython().run_line_magic('load_ext', 'autoreload')\\n"
+        "    get_ipython().run_line_magic('autoreload', '2')\\n"
+        "except Exception:\\n"
+        "    pass\\n",
+        timeout_sec=20,
+    )
+    log(f"[KERNEL BOOT] Started persistent kernel pid={{p.pid}} with autoreload=2")
+    return kc, p.pid
+
+
+def execute_cell_on_kernel(kc, kernel_pid, nbformat_mod, cell, timeout_sec):
+    if cell.cell_type != "code":
+        return
+    cell["outputs"] = []
+    cell["execution_count"] = None
+    src = cell.get("source", "")
+    if isinstance(src, list):
+        src = "".join(src)
+    if not src.strip():
+        return
+
+    msg_id = kc.execute(src, store_history=True, allow_stdin=False)
+    t0 = time.time()
+    last_alive_check = t0
+    cell_error = None
+
+    while True:
+        now = time.time()
+        if timeout_sec is not None and (now - t0) > timeout_sec:
+            raise TimeoutError(f"Cell execution exceeded timeout ({{timeout_sec}}s)")
+        if (now - last_alive_check) >= 5.0:
+            last_alive_check = now
+            if not _pid_alive(kernel_pid):
+                raise PersistentDeadKernelError(f"Persistent kernel pid={{kernel_pid}} died mid-cell (likely RAM/CUDA OOM)")
+
+        try:
+            msg = kc.get_iopub_msg(timeout=1.0)
+        except queue.Empty:
+            continue
+
+        if msg.get("parent_header", {{}}).get("msg_id") != msg_id:
+            continue
+
+        mtype = msg.get("msg_type", "")
+        content = msg.get("content", {{}})
+
+        if mtype == "execute_input":
+            cell["execution_count"] = content.get("execution_count")
+        elif mtype == "stream":
+            cell["outputs"].append(
+                nbformat_mod.v4.new_output(
+                    "stream",
+                    name=content.get("name", "stdout"),
+                    text=content.get("text", ""),
+                )
+            )
+        elif mtype == "display_data":
+            cell["outputs"].append(
+                nbformat_mod.v4.new_output(
+                    "display_data",
+                    data=content.get("data", {{}}),
+                    metadata=content.get("metadata", {{}}),
+                )
+            )
+        elif mtype == "execute_result":
+            cell["outputs"].append(
+                nbformat_mod.v4.new_output(
+                    "execute_result",
+                    execution_count=content.get("execution_count"),
+                    data=content.get("data", {{}}),
+                    metadata=content.get("metadata", {{}}),
+                )
+            )
+        elif mtype == "error":
+            ename = content.get("ename", "Error")
+            evalue = content.get("evalue", "")
+            tb = content.get("traceback", [])
+            cell["outputs"].append(
+                nbformat_mod.v4.new_output(
+                    "error",
+                    ename=ename,
+                    evalue=evalue,
+                    traceback=tb,
+                )
+            )
+            cell_error = (ename, evalue)
+        elif mtype == "status" and content.get("execution_state") == "idle":
+            break
+
+    # Drain matching shell reply
+    try:
+        shell_deadline = time.time() + 30.0
+        while time.time() < shell_deadline:
+            reply = kc.get_shell_msg(timeout=2.0)
+            if reply.get("parent_header", {{}}).get("msg_id") != msg_id:
+                continue
+            rcontent = reply.get("content", {{}})
+            if cell["execution_count"] is None and rcontent.get("execution_count") is not None:
+                cell["execution_count"] = rcontent.get("execution_count")
+            if rcontent.get("status") == "error" and cell_error is None:
+                cell_error = (rcontent.get("ename", "Error"), rcontent.get("evalue", ""))
+            break
+    except Exception:
+        pass
+
+    if cell_error is not None:
+        raise PersistentCellError(f"{{cell_error[0]}}: {{cell_error[1]}}")
 
 
 def write_and_push_status(state, reason=""):
@@ -751,7 +1012,7 @@ def main():
     if os.path.exists(RESULT_FILE):
         os.remove(RESULT_FILE)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Relay-capable VM worker v3.5.2 started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.6.0 started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
@@ -773,7 +1034,7 @@ def main():
     os.environ["PYTHONPATH"] = root + (":" + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
 
     write_and_push_status("RUNNING", "Syncing Drive files")
-    log(f"[START] run_id={{CFG['run_id']}} folder={{CFG['drive_folder']}} nb={{CFG['notebook_name']}} cells={{CFG['cells_spec']}}")
+    log(f"[START] run_id={{CFG['run_id']}} folder={{CFG['drive_folder']}} nb={{CFG['notebook_name']}} cells={{CFG['cells_spec']}} reset_kernel={{CFG['reset_kernel']}}")
 
     if CFG["sync_all"]:
         subprocess.run([
@@ -797,17 +1058,15 @@ def main():
 
     try:
         import nbformat
-        from nbclient import NotebookClient
-        from nbclient.exceptions import CellExecutionError, DeadKernelError
+        from jupyter_client import BlockingKernelClient
     except ImportError:
-        log("[PIP] Installing nbformat and nbclient...")
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "nbformat", "nbclient"], check=True)
+        log("[PIP] Installing nbformat and jupyter_client...")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "nbformat", "jupyter_client", "ipykernel"], check=True)
         import nbformat
-        from nbclient import NotebookClient
-        from nbclient.exceptions import CellExecutionError, DeadKernelError
+        from jupyter_client import BlockingKernelClient
 
     req_path = os.path.join(root, "requirements.txt")
-    req_marker = f"/tmp/.req_installed_{{CFG['drive_folder'].replace('/', '_')}}"
+    req_marker = f"/tmp/.req_installed_{{PROJECT_SLUG}}"
     if os.path.exists(req_path) and not os.path.exists(req_marker):
         log(f"[PIP] Installing {{req_path}}...")
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_path], check=False)
@@ -820,30 +1079,31 @@ def main():
     final_state = "DONE"
     final_reason = ""
     total_cells = len(nb.cells)
+    kc = None
     try:
-        client = NotebookClient(
-            nb,
-            timeout=CFG["cell_timeout"],
-            kernel_name="python3",
-            resources={{"metadata": {{"path": root}}}},
-        )
-        with client.setup_kernel():
+        if total_cells == 0 and CFG["reset_kernel"]:
+            kill_persistent_kernel()
+            final_reason = "Persistent kernel reset cleanly."
+            log("[KERNEL RESET] Done (no cells requested).")
+        else:
+            kc, kernel_pid = ensure_persistent_kernel(BlockingKernelClient, root, reset=CFG["reset_kernel"])
             for cell_pos, cell in enumerate(nb.cells):
                 orig_idx = cell.get("metadata", {{}}).get("orig_code_cell_index", cell_pos + 1)
-                step_msg = f"Running cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}})"
+                step_msg = f"Running cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}}) [kernel pid={{kernel_pid}}]"
                 log(f"[CELL START] {{step_msg}}")
                 with PUSH_LOCK:
                     write_and_push_status("RUNNING", step_msg)
-                client.execute_cell(cell, cell_pos)
+                execute_cell_on_kernel(kc, kernel_pid, nbformat, cell, CFG["cell_timeout"])
                 if cell.cell_type == "code":
                     done_msg = f"Completed cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}})"
                     log(f"[CELL DONE] {{done_msg}} — syncing outputs & *_output.ipynb to Drive...")
                     push_live_snapshot(nbformat, nb, root, state="RUNNING", reason=done_msg, push_outputs=True)
-    except DeadKernelError as e:
+    except PersistentDeadKernelError as e:
         final_state = "FAILED"
-        final_reason = f"Child kernel died (likely RAM/CUDA OOM): {{e}}"
+        final_reason = f"Persistent kernel died (likely RAM/CUDA OOM): {{e}}"
         log(f"[OOM/DEAD KERNEL] {{final_reason}}")
-    except CellExecutionError as e:
+        kill_persistent_kernel()
+    except PersistentCellError as e:
         final_state = "FAILED"
         final_reason = str(e)[:500]
         log(f"[CELL ERROR] {{final_reason}}")
@@ -852,6 +1112,12 @@ def main():
         final_reason = f"{{type(e).__name__}}: {{e}}"
         log(f"[UNEXPECTED ERROR] {{final_reason}}\\n{{traceback.format_exc()}}")
     finally:
+        if kc is not None:
+            try:
+                # Disconnect client sockets ONLY — keep persistent kernel alive in RAM/VRAM!
+                kc.stop_channels()
+            except Exception:
+                pass
         STOP_EVENT.set()
         bg.join(timeout=5)
         try:
@@ -882,7 +1148,7 @@ def main():
             json.dump({{"state": final_state, "reason": final_reason}}, rf)
         if os.path.exists(PID_FILE):
             os.remove(PID_FILE)
-        log(f"[FINISHED] state={{final_state}} reason={{final_reason}}")
+        log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays alive for next row)")
 
 
 if __name__ == "__main__":
@@ -957,6 +1223,7 @@ if os.path.exists(pid_file):
     except Exception as e:
         print(f'[SAVE_AND_KILL] PID stop note: {{e}}', flush=True)
 
+subprocess.run('pkill -f "ipykernel_launcher" || true', shell=True)
 subprocess.run('pkill -f "rclone copy" || true', shell=True)
 folder = {DRIVE_FOLDER!r}
 if folder:
@@ -1039,7 +1306,7 @@ def main():
     stem = NOTEBOOK_NAME.removesuffix(".ipynb")
     nb_in = os.path.abspath(os.path.join("work", NOTEBOOK_NAME))
     nb_run = os.path.abspath(os.path.join("work", f"{stem}_run.ipynb"))
-    selected_cells = prepare_filtered_notebook(nb_in, nb_run, CELLS_SPEC)
+    selected_cells, reset_kernel = prepare_filtered_notebook(nb_in, nb_run, CELLS_SPEC)
 
     alive = probe_session_alive()
     if alive:
@@ -1078,10 +1345,10 @@ def main():
 
     vm_exec_path = os.path.abspath("work/_vm_exec.py")
     with open(vm_exec_path, "w", encoding="utf-8") as f:
-        f.write(build_vm_exec_script(selected_cells, is_fresh_vm=is_fresh_vm))
+        f.write(build_vm_exec_script(selected_cells, is_fresh_vm=is_fresh_vm, reset_kernel=reset_kernel))
 
-    if is_fresh_vm:
-        run_colab("upload", "-s", SESSION, RCLONE_CONF_PATH, "/content/.rclone.conf")
+    # Always ensure .rclone.conf is present on the VM (prevents missing config after RELAY_TEST reuse)
+    run_colab("upload", "-s", SESSION, RCLONE_CONF_PATH, "/content/.rclone.conf")
     run_colab("upload", "-s", SESSION, nb_run, "/tmp/_run.ipynb")
     run_colab("upload", "-s", SESSION, vm_exec_path, "/tmp/_vm_exec.py")
 
