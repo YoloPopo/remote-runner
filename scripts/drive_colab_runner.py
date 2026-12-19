@@ -1,5 +1,5 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.6.2 — Persistent Kernel + Drive-Verified Watch Recovery + Fast Single-Cell Sync).
+Universal Attached Colab Runner for GitHub Actions (v3.7.0 — Stay-Attached 45-Min Idle Loop + Persistent Kernel + Instant Per-Cell Email Relay).
 
 Upgrades in v3.6.1 over v3.6.0:
 - Transient WebSocket drop resilience in `attach_and_relay()`:
@@ -60,6 +60,12 @@ SYNC_INTERVAL_SEC = int(os.environ.get("SYNC_INTERVAL_SEC", "300") or "300")
 SNAPSHOT_INTERVAL_SEC = int(os.environ.get("SNAPSHOT_INTERVAL_SEC", "300") or "300")
 PROBE_TIMEOUT_SEC = int(os.environ.get("PROBE_TIMEOUT_SEC", "30") or "30")
 SURVIVAL_INTERVALS_RAW = os.environ.get("SURVIVAL_INTERVALS_MIN", "0.5,1,2,3,4").strip() or "0.5,1,2,3,4"
+IDLE_TIMEOUT_MIN = int(os.environ.get("IDLE_TIMEOUT_MIN", "45") or "45")
+IDLE_POLL_SEC = int(os.environ.get("IDLE_POLL_SEC", "5") or "5")
+NOTIFY_RELAY_URL = os.environ.get("NOTIFY_RELAY_URL", "").strip()
+NOTIFY_RELAY_SECRET = os.environ.get("NOTIFY_RELAY_SECRET", "").strip()
+NOTIFY_TO = os.environ.get("NOTIFY_TO", "").strip()
+NOTIFIED_MARKER = os.path.abspath("work/.notified_in_runner")
 
 
 def _parse_config_tab_from_xlsx(xlsx_path: str) -> dict[str, str]:
@@ -135,7 +141,7 @@ def _parse_config_tab_from_xlsx(xlsx_path: str) -> dict[str, str]:
 
 def load_sheet_config():
     global CELL_TIMEOUT, ATTACHED_TIMEOUT, RELAY_HANDOFF_SEC
-    global SYNC_INTERVAL_SEC, SNAPSHOT_INTERVAL_SEC, PROBE_TIMEOUT_SEC, SURVIVAL_INTERVALS_RAW
+    global SYNC_INTERVAL_SEC, SNAPSHOT_INTERVAL_SEC, PROBE_TIMEOUT_SEC, SURVIVAL_INTERVALS_RAW, IDLE_TIMEOUT_MIN
     os.makedirs("work", exist_ok=True)
     xlsx_path = os.path.abspath("work/_queue_config.xlsx")
     res = subprocess.run(
@@ -168,6 +174,7 @@ def load_sheet_config():
     SNAPSHOT_INTERVAL_SEC = _int_opt("snapshot_interval_sec", SNAPSHOT_INTERVAL_SEC, min_val=30)
     SYNC_INTERVAL_SEC = _int_opt("sync_interval_sec", SYNC_INTERVAL_SEC, min_val=0)
     PROBE_TIMEOUT_SEC = _int_opt("probe_timeout_sec", PROBE_TIMEOUT_SEC, min_val=10)
+    IDLE_TIMEOUT_MIN = _int_opt("idle_timeout_min", IDLE_TIMEOUT_MIN, min_val=0)
     if sheet_cfg.get("survival_intervals_min"):
         SURVIVAL_INTERVALS_RAW = sheet_cfg["survival_intervals_min"].strip()
 
@@ -175,7 +182,7 @@ def load_sheet_config():
         f"[CONFIG] Loaded from {QUEUE_SHEET_NAME}!Config -> "
         f"attached_timeout_sec={ATTACHED_TIMEOUT}, relay_handoff_sec={RELAY_HANDOFF_SEC}, "
         f"cell_timeout_sec={CELL_TIMEOUT}, snapshot_interval_sec={SNAPSHOT_INTERVAL_SEC}, "
-        f"sync_interval_sec={SYNC_INTERVAL_SEC}, probe_timeout_sec={PROBE_TIMEOUT_SEC}",
+        f"sync_interval_sec={SYNC_INTERVAL_SEC}, probe_timeout_sec={PROBE_TIMEOUT_SEC}, idle_timeout_min={IDLE_TIMEOUT_MIN}",
         flush=True,
     )
 
@@ -246,6 +253,46 @@ def read_drive_run_status() -> dict:
             return json.load(f)
     except Exception:
         return {}
+
+
+def send_job_event_email(status: str, folder: str, notebook: str, cells: str, run_id: str, reason: str = ""):
+    if not (NOTIFY_RELAY_URL and NOTIFY_RELAY_SECRET and NOTIFY_TO):
+        return False
+    run_url = f"https://github.com/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}" if GITHUB_REPOSITORY else ""
+    now_iso = utc_now()
+    subject = f"[COLAB_JOB_EVENT] {folder or ACTION} | cells={cells} | {status}"
+    body = "\n".join([
+        f"action: {ACTION}",
+        f"status: {status}",
+        f"drive_folder: {folder}",
+        f"notebook_name: {notebook}",
+        f"cells: {cells}",
+        f"run_id: {run_id}",
+        f"run_url: {run_url}",
+        f"reason: {reason}",
+        f"updated_at: {now_iso}",
+    ])
+    payload = json.dumps({
+        "secret": NOTIFY_RELAY_SECRET,
+        "to": NOTIFY_TO,
+        "subject": subject,
+        "body": body,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        NOTIFY_RELAY_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req, timeout=20).read()
+        with open(NOTIFIED_MARKER, "w", encoding="utf-8") as mf:
+            mf.write(f"{run_id}:{status}:{now_iso}\n")
+        print(f"[NOTIFY] Sent [COLAB_JOB_EVENT] status={status} cells={cells} run_id={run_id}", flush=True)
+        return True
+    except Exception as e:
+        print(f"[NOTIFY WARN] Failed to send email: {e}", flush=True)
+        return False
 
 
 def write_relay_state(payload: dict):
@@ -477,6 +524,20 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
                     "updated_at": utc_now(),
                 })
                 push_launch_log_now()
+            if "[IDLE_JOB_EVENT] " in line:
+                try:
+                    ev = json.loads(line.split("[IDLE_JOB_EVENT] ", 1)[1].strip())
+                    send_job_event_email(
+                        status=str(ev.get("state", "DONE")).upper(),
+                        folder=str(ev.get("drive_folder", DRIVE_FOLDER)),
+                        notebook=str(ev.get("notebook", NOTEBOOK_NAME)),
+                        cells=str(ev.get("cells", CELLS_SPEC)),
+                        run_id=str(ev.get("run_id", RUN_ID)),
+                        reason=str(ev.get("reason", "")),
+                    )
+                    push_launch_log_now()
+                except Exception as e:
+                    print(f"[NOTIFY WARN] Could not parse IDLE_JOB_EVENT: {e}", flush=True)
             if "[JOB_RESULT] " in line:
                 try:
                     job_result = json.loads(line.split("[JOB_RESULT] ", 1)[1].strip())
@@ -515,7 +576,7 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
         reason = str(job_result.get("reason", ""))
         print(f"[FINAL] Worker completed: state={state} reason={reason}", flush=True)
         push_launch_log_now()
-        if state != "DONE":
+        if state not in ("DONE", "SAVED_AND_KILLED"):
             push_host_status("FAILED", reason or "Worker failed")
             sys.exit(1)
         return
@@ -639,6 +700,8 @@ def build_vm_exec_script(selected_cells: list[int], is_fresh_vm: bool, reset_ker
         "snapshot_interval_sec": SNAPSHOT_INTERVAL_SEC,
         "is_fresh_vm": is_fresh_vm,
         "reset_kernel": reset_kernel,
+        "idle_timeout_sec": IDLE_TIMEOUT_MIN * 60,
+        "idle_poll_sec": IDLE_POLL_SEC,
     }
 
     return f'''import base64
@@ -1107,7 +1170,7 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.6.2 started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.7.0 (stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
@@ -1167,90 +1230,252 @@ def main():
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_path], check=False)
         open(req_marker, "w").close()
 
-    nb = nbformat.read(RUN_NB, as_version=4)
-    bg = threading.Thread(target=background_loop, args=(root, nbformat, nb), daemon=True)
-    bg.start()
+    def _parse_cells_spec_vm(spec, total_code_cells):
+        raw = (spec or "").strip()
+        rst = False
+        if raw.upper().startswith("RESET"):
+            rst = True
+            if ":" in raw:
+                raw = raw.split(":", 1)[1].strip()
+            else:
+                return [], True
+        if not raw or raw.lower() == "all":
+            return list(range(1, total_code_cells + 1)), rst
+        sel = set()
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                a, b = part.split("-", 1)
+                for idx in range(int(a), int(b) + 1):
+                    if 1 <= idx <= total_code_cells:
+                        sel.add(idx)
+            else:
+                idx = int(part)
+                if 1 <= idx <= total_code_cells:
+                    sel.add(idx)
+        return sorted(sel), rst
 
-    final_state = "DONE"
-    final_reason = ""
-    total_cells = len(nb.cells)
-    kc = None
-    synced_after_last_cell = False
-    try:
-        if total_cells == 0 and CFG["reset_kernel"]:
-            kill_persistent_kernel()
-            final_reason = "Persistent kernel reset cleanly."
-            log("[KERNEL RESET] Done (no cells requested).")
-        else:
-            kc, kernel_pid = ensure_persistent_kernel(BlockingKernelClient, root, reset=CFG["reset_kernel"])
-            for cell_pos, cell in enumerate(nb.cells):
-                synced_after_last_cell = False
-                orig_idx = cell.get("metadata", {{}}).get("orig_code_cell_index", cell_pos + 1)
-                step_msg = f"Running cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}}) [kernel pid={{kernel_pid}}]"
-                log(f"[CELL START] {{step_msg}}")
-                with PUSH_LOCK:
-                    write_and_push_status("RUNNING", step_msg)
-                execute_cell_on_kernel(kc, kernel_pid, nbformat, cell, CFG["cell_timeout"])
-                if cell.cell_type == "code":
-                    done_msg = f"Completed cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}})"
-                    is_last = (cell_pos + 1) == total_cells
-                    if is_last:
-                        log(f"[CELL DONE] {{done_msg}} — proceeding directly to final push...")
-                    else:
-                        log(f"[CELL DONE] {{done_msg}} — syncing outputs & *_output.ipynb to Drive...")
-                        push_live_snapshot(nbformat, nb, root, state="RUNNING", reason=done_msg, push_outputs=True)
-                        synced_after_last_cell = True
-    except PersistentDeadKernelError as e:
-        final_state = "FAILED"
-        final_reason = f"Persistent kernel died (likely RAM/CUDA OOM): {{e}}"
-        log(f"[OOM/DEAD KERNEL] {{final_reason}}")
-        kill_persistent_kernel()
-    except PersistentCellError as e:
-        final_state = "FAILED"
-        final_reason = str(e)[:500]
-        log(f"[CELL ERROR] {{final_reason}}")
-    except Exception as e:
-        final_state = "FAILED"
-        final_reason = f"{{type(e).__name__}}: {{e}}"
-        log(f"[UNEXPECTED ERROR] {{final_reason}}\\n{{traceback.format_exc()}}")
-    finally:
-        if kc is not None:
-            try:
-                kc.stop_channels()
-            except Exception:
-                pass
-        STOP_EVENT.set()
-        bg.join(timeout=5)
+    def _filter_nb_vm(nb_in_path, nb_out_path, spec):
+        with open(nb_in_path, "r", encoding="utf-8") as f_in:
+            nb_raw = json.load(f_in)
+        code_cells = [c for c in nb_raw.get("cells", []) if c.get("cell_type") == "code"]
+        sel, rst = _parse_cells_spec_vm(spec, len(code_cells))
+        sel_set = set(sel)
+        new_cells = []
+        c_idx = 0
+        for cell in nb_raw.get("cells", []):
+            if cell.get("cell_type") == "code":
+                c_idx += 1
+                if c_idx in sel_set:
+                    c = dict(cell)
+                    c["outputs"] = []
+                    c["execution_count"] = None
+                    c.setdefault("metadata", {{}})["orig_code_cell_index"] = c_idx
+                    new_cells.append(c)
+        out_raw = dict(nb_raw)
+        out_raw["cells"] = new_cells
+        with open(nb_out_path, "w", encoding="utf-8") as f_out:
+            json.dump(out_raw, f_out, indent=1)
+        return sel, rst
+
+    def _run_one_job(cur_nb_path, cur_run_id, cur_cells_spec, cur_reset, cur_folder, cur_nb_name):
+        global STOP_EVENT
+        CFG["run_id"] = cur_run_id
+        CFG["cells_spec"] = cur_cells_spec
+        CFG["reset_kernel"] = cur_reset
+        CFG["drive_folder"] = cur_folder
+        CFG["notebook_name"] = cur_nb_name
+        stem = cur_nb_name.removesuffix(".ipynb")
+        CFG["out_nb_rel"] = f"{{stem}}_output.ipynb"
+        nb = nbformat.read(cur_nb_path, as_version=4)
+        STOP_EVENT = threading.Event()
+        bg = threading.Thread(target=background_loop, args=(root, nbformat, nb), daemon=True)
+        bg.start()
+
+        final_state = "DONE"
+        final_reason = ""
+        total_cells = len(nb.cells)
+        kc = None
+        synced_after_last_cell = False
         try:
-            with PUSH_LOCK:
-                nbformat.write(nb, OUT_NB)
-                report = audit_and_extract_plots(nb)
-            if report["failed_cells"] or report["unexecuted_cells"]:
-                final_state = "FAILED"
-                if not final_reason:
-                    final_reason = f"failed={{len(report['failed_cells'])}} unexecuted={{len(report['unexecuted_cells'])}}"
+            if total_cells == 0 and cur_reset:
+                kill_persistent_kernel()
+                final_reason = "Persistent kernel reset cleanly."
+                log("[KERNEL RESET] Done (no cells requested).")
+            else:
+                kc, kernel_pid = ensure_persistent_kernel(BlockingKernelClient, root, reset=cur_reset)
+                for cell_pos, cell in enumerate(nb.cells):
+                    synced_after_last_cell = False
+                    orig_idx = cell.get("metadata", {{}}).get("orig_code_cell_index", cell_pos + 1)
+                    step_msg = f"Running cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}}) [kernel pid={{kernel_pid}}]"
+                    log(f"[CELL START] {{step_msg}}")
+                    with PUSH_LOCK:
+                        write_and_push_status("RUNNING", step_msg)
+                    execute_cell_on_kernel(kc, kernel_pid, nbformat, cell, CFG["cell_timeout"])
+                    if cell.cell_type == "code":
+                        done_msg = f"Completed cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}})"
+                        is_last = (cell_pos + 1) == total_cells
+                        if is_last:
+                            log(f"[CELL DONE] {{done_msg}} — proceeding directly to final push...")
+                        else:
+                            log(f"[CELL DONE] {{done_msg}} — syncing outputs & *_output.ipynb to Drive...")
+                            push_live_snapshot(nbformat, nb, root, state="RUNNING", reason=done_msg, push_outputs=True)
+                            synced_after_last_cell = True
+        except PersistentDeadKernelError as e:
+            final_state = "FAILED"
+            final_reason = f"Persistent kernel died (likely RAM/CUDA OOM): {{e}}"
+            log(f"[OOM/DEAD KERNEL] {{final_reason}}")
+            kill_persistent_kernel()
+        except PersistentCellError as e:
+            final_state = "FAILED"
+            final_reason = str(e)[:500]
+            log(f"[CELL ERROR] {{final_reason}}")
         except Exception as e:
             final_state = "FAILED"
-            final_reason = final_reason or f"Audit failed: {{e}}"
+            final_reason = f"{{type(e).__name__}}: {{e}}"
+            log(f"[UNEXPECTED ERROR] {{final_reason}}\\n{{traceback.format_exc()}}")
+        finally:
+            if kc is not None:
+                try:
+                    kc.stop_channels()
+                except Exception:
+                    pass
+            STOP_EVENT.set()
+            bg.join(timeout=5)
+            try:
+                with PUSH_LOCK:
+                    nbformat.write(nb, OUT_NB)
+                    report = audit_and_extract_plots(nb)
+                if report["failed_cells"] or report["unexecuted_cells"]:
+                    final_state = "FAILED"
+                    if not final_reason:
+                        final_reason = f"failed={{len(report['failed_cells'])}} unexecuted={{len(report['unexecuted_cells'])}}"
+            except Exception as e:
+                final_state = "FAILED"
+                final_reason = final_reason or f"Audit failed: {{e}}"
 
-        log("[FINAL PUSH] Pushing heavy outputs, *_output.ipynb, audit, and plots...")
-        with PUSH_LOCK:
-            if not synced_after_last_cell:
-                push_heavy_outputs(root)
-            if os.path.exists(OUT_NB):
-                subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
-            if os.path.exists(AUDIT_FILE):
-                subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
-                subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json"], check=False)
-                subprocess.run(["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
-            if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
-                subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
-            log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays alive for next row)")
-            write_and_push_status(final_state, final_reason)
-        with open(RESULT_FILE, "w", encoding="utf-8") as rf:
-            json.dump({{"state": final_state, "reason": final_reason}}, rf)
-        if os.path.exists(PID_FILE):
-            os.remove(PID_FILE)
+            log("[FINAL PUSH] Pushing heavy outputs, *_output.ipynb, audit, and plots...")
+            with PUSH_LOCK:
+                if not synced_after_last_cell:
+                    push_heavy_outputs(root)
+                if os.path.exists(OUT_NB):
+                    subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
+                if os.path.exists(AUDIT_FILE):
+                    subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
+                    subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json"], check=False)
+                    subprocess.run(["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
+                if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
+                    subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
+                log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays alive)")
+                write_and_push_status(final_state, final_reason)
+        return final_state, final_reason
+
+    idle_timeout_sec = max(0, int(CFG.get("idle_timeout_sec", 2700)))
+    idle_poll_sec = max(3, int(CFG.get("idle_poll_sec", 5)))
+    next_cmd_local = "/tmp/next_cmd.json"
+    last_cmd_id = ""
+    try:
+        if os.path.exists(next_cmd_local):
+            os.remove(next_cmd_local)
+        r0 = subprocess.run(["rclone", "copyto", "gdrive:_colab_runner/next_cmd.json", next_cmd_local], check=False, capture_output=True)
+        if r0.returncode == 0 and os.path.exists(next_cmd_local):
+            last_cmd_id = str(json.load(open(next_cmd_local, "r", encoding="utf-8")).get("cmd_id", ""))
+    except Exception:
+        pass
+
+    final_state, final_reason = _run_one_job(
+        RUN_NB, CFG["run_id"], CFG["cells_spec"], CFG["reset_kernel"], CFG["drive_folder"], CFG["notebook_name"]
+    )
+    ev = {{
+        "state": final_state,
+        "drive_folder": CFG["drive_folder"],
+        "notebook": CFG["notebook_name"],
+        "cells": CFG["cells_spec"],
+        "run_id": CFG["run_id"],
+        "reason": final_reason,
+    }}
+    log(f"[IDLE_JOB_EVENT] {{json.dumps(ev)}}")
+
+    if idle_timeout_sec > 0:
+        idle_start = time.time()
+        last_idle_log = idle_start
+        log(f"[IDLE_WAIT] Staying attached for up to {{idle_timeout_sec // 60}} min waiting for gdrive:_colab_runner/next_cmd.json...")
+        while True:
+            elapsed_idle = time.time() - idle_start
+            if elapsed_idle >= idle_timeout_sec:
+                log(f"[IDLE_TIMEOUT] Reached {{idle_timeout_sec // 60}} min idle with no new command; shutting down cleanly.")
+                final_state = "SAVED_AND_KILLED"
+                final_reason = f"Idle timeout after {{idle_timeout_sec // 60}} min"
+                write_and_push_status(final_state, final_reason)
+                break
+            if time.time() - last_idle_log >= 300:
+                log(f"[IDLE_WAIT] Still warm ({{int(elapsed_idle // 60)}}m/{{idle_timeout_sec // 60}}m idle)")
+                last_idle_log = time.time()
+            try:
+                if os.path.exists(next_cmd_local):
+                    os.remove(next_cmd_local)
+                rc_cmd = subprocess.run(
+                    ["rclone", "copyto", "gdrive:_colab_runner/next_cmd.json", next_cmd_local],
+                    check=False, capture_output=True
+                )
+                if rc_cmd.returncode == 0 and os.path.exists(next_cmd_local):
+                    cmd_obj = json.load(open(next_cmd_local, "r", encoding="utf-8"))
+                    cmd_id = str(cmd_obj.get("cmd_id", "")).strip()
+                    cmd_type = str(cmd_obj.get("cmd", "")).strip().upper()
+                    if cmd_id and cmd_id != last_cmd_id:
+                        last_cmd_id = cmd_id
+                        if cmd_type in ("STOP", "KILL", "SAVE_AND_KILL"):
+                            log(f"[NEXT_CMD] Received {{cmd_type}} (cmd_id={{cmd_id}}); pushing final sync and exiting.")
+                            with PUSH_LOCK:
+                                push_heavy_outputs(root)
+                            final_state = "SAVED_AND_KILLED"
+                            final_reason = f"Stopped by next_cmd ({{cmd_id}})"
+                            write_and_push_status(final_state, final_reason)
+                            break
+                        if cmd_type == "RUN":
+                            n_folder = str(cmd_obj.get("drive_folder", CFG["drive_folder"])).strip() or CFG["drive_folder"]
+                            n_nb = str(cmd_obj.get("notebook_name", CFG["notebook_name"])).strip() or CFG["notebook_name"]
+                            n_cells = str(cmd_obj.get("cells", "all")).strip() or "all"
+                            n_run_id = str(cmd_obj.get("run_id", cmd_id)).strip() or cmd_id
+                            log(f"[NEXT_CMD] Received RUN cmd_id={{cmd_id}} folder={{n_folder}} nb={{n_nb}} cells={{n_cells}}")
+                            root = "/content/drive/MyDrive/" + n_folder
+                            os.makedirs(root, exist_ok=True)
+                            subprocess.run([
+                                "rclone", "copy", f"gdrive:{{n_folder}}", root,
+                                "--update", "--max-depth", "1", "--include", "*.py", "--include", "requirements.txt",
+                                "--transfers=4", "--checkers=8"
+                            ], check=False)
+                            nb_full = "/tmp/_next_full.ipynb"
+                            nb_filt = "/tmp/_next_run.ipynb"
+                            subprocess.run(["rclone", "copyto", f"gdrive:{{n_folder}}/{{n_nb}}", nb_full], check=False)
+                            if not os.path.exists(nb_full):
+                                final_state, final_reason = "FAILED", f"Missing notebook gdrive:{{n_folder}}/{{n_nb}}"
+                            else:
+                                _filter_nb_vm(nb_full, nb_filt, n_cells)
+                                _, n_rst = _parse_cells_spec_vm(n_cells, len([c for c in json.load(open(nb_full, "r", encoding="utf-8")).get("cells", []) if c.get("cell_type") == "code"]))
+                                final_state, final_reason = _run_one_job(nb_filt, n_run_id, n_cells, n_rst, n_folder, n_nb)
+                            ev = {{
+                                "state": final_state,
+                                "drive_folder": n_folder,
+                                "notebook": n_nb,
+                                "cells": n_cells,
+                                "run_id": n_run_id,
+                                "reason": final_reason,
+                            }}
+                            log(f"[IDLE_JOB_EVENT] {{json.dumps(ev)}}")
+                            idle_start = time.time()
+                            last_idle_log = idle_start
+                            continue
+            except Exception as e:
+                log(f"[IDLE_WAIT WARN] {{e}}")
+            time.sleep(idle_poll_sec)
+
+    with open(RESULT_FILE, "w", encoding="utf-8") as rf:
+        json.dump({{"state": final_state, "reason": final_reason}}, rf)
+    if os.path.exists(PID_FILE):
+        os.remove(PID_FILE)
 
 
 if __name__ == "__main__":
@@ -1358,6 +1583,8 @@ print('[SAVE_AND_KILL PUSH DONE]', flush=True)
 
 
 def main():
+    if os.path.exists(NOTIFIED_MARKER):
+        os.remove(NOTIFIED_MARKER)
     load_sheet_config()
     verify_colab_auth()
 
