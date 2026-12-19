@@ -1,5 +1,5 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.6.1 — Persistent Kernel + WebSocket Auto-Reconnect + Silent Logs + 5h Baton Relay).
+Universal Attached Colab Runner for GitHub Actions (v3.6.2 — Persistent Kernel + Drive-Verified Watch Recovery + Fast Single-Cell Sync).
 
 Upgrades in v3.6.1 over v3.6.0:
 - Transient WebSocket drop resilience in `attach_and_relay()`:
@@ -230,6 +230,24 @@ def push_host_status(state: str, reason: str = ""):
     )
 
 
+def read_drive_run_status() -> dict:
+    if not DRIVE_FOLDER:
+        return {}
+    tmp = os.path.join(tempfile.gettempdir(), f"status_read_{RUN_ID}.json")
+    res = subprocess.run(
+        ["rclone", "copyto", f"gdrive:{DRIVE_FOLDER}/logs/run_status.json", tmp],
+        check=False,
+        capture_output=True,
+    )
+    if res.returncode != 0 or not os.path.exists(tmp):
+        return {}
+    try:
+        with open(tmp, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
 def write_relay_state(payload: dict):
     tmp = os.path.join(tempfile.gettempdir(), "relay_state.json")
     with open(tmp, "w", encoding="utf-8") as f:
@@ -392,7 +410,9 @@ while True:
     if (time.time() - start) >= HANDOFF_SEC:
         print(f"\\n[RELAY_HANDOFF_DUE] hop={{HOP}} elapsed={{int(time.time()-start)}}s", flush=True)
         break
-    time.sleep(5)
+    if int(time.time() - start) > 0 and int(time.time() - start) % 60 < 2:
+        print(f"[WATCH] alive hop={{HOP}} elapsed={{int(time.time()-start)}}s", flush=True)
+    time.sleep(2)
 '''
 
 
@@ -470,6 +490,14 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
             break
 
         if attempt < max_reconnects:
+            drive_st = read_drive_run_status()
+            if drive_st.get("run_id") == RUN_ID and str(drive_st.get("state", "")).upper() in ("DONE", "FAILED"):
+                job_result = {
+                    "state": str(drive_st.get("state", "FAILED")).upper(),
+                    "reason": str(drive_st.get("reason", "")),
+                }
+                print(f"[WATCH RECOVERED] Drive run_status.json already terminal ({job_result['state']}); skipping further reconnects.", flush=True)
+                break
             print(
                 f"[WATCH RECONNECT] WebSocket dropped (rc={rc}) before job_result.json; "
                 f"re-attaching in 5s ({attempt}/{max_reconnects})...",
@@ -507,6 +535,23 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
         return
 
     if rc != 0:
+        # Before declaring failure, verify if VM already completed & pushed DONE to Drive
+        drive_st = read_drive_run_status()
+        if drive_st.get("run_id") == RUN_ID:
+            d_state = str(drive_st.get("state", "")).upper()
+            d_reason = str(drive_st.get("reason", ""))
+            if d_state == "DONE":
+                print(
+                    f"[FINAL RECOVERED] Watch socket dropped (rc={rc}), but Drive run_status.json "
+                    f"confirms run_id={RUN_ID} completed DONE. Exiting cleanly.",
+                    flush=True,
+                )
+                push_launch_log_now()
+                return
+            if d_state == "FAILED":
+                print(f"[FINAL] Drive run_status.json confirms FAILED: {d_reason}", flush=True)
+                push_launch_log_now()
+                sys.exit(1)
         reason = f"Attached watch exited abnormally (rc={rc}) after {max_reconnects} reconnect attempts"
         print(f"[ATTACHED FAIL] {reason}", flush=True)
         push_host_status("FAILED", reason)
@@ -1062,7 +1107,7 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.6.1 started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.6.2 started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
@@ -1130,6 +1175,7 @@ def main():
     final_reason = ""
     total_cells = len(nb.cells)
     kc = None
+    synced_after_last_cell = False
     try:
         if total_cells == 0 and CFG["reset_kernel"]:
             kill_persistent_kernel()
@@ -1138,6 +1184,7 @@ def main():
         else:
             kc, kernel_pid = ensure_persistent_kernel(BlockingKernelClient, root, reset=CFG["reset_kernel"])
             for cell_pos, cell in enumerate(nb.cells):
+                synced_after_last_cell = False
                 orig_idx = cell.get("metadata", {{}}).get("orig_code_cell_index", cell_pos + 1)
                 step_msg = f"Running cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}}) [kernel pid={{kernel_pid}}]"
                 log(f"[CELL START] {{step_msg}}")
@@ -1146,8 +1193,13 @@ def main():
                 execute_cell_on_kernel(kc, kernel_pid, nbformat, cell, CFG["cell_timeout"])
                 if cell.cell_type == "code":
                     done_msg = f"Completed cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}})"
-                    log(f"[CELL DONE] {{done_msg}} — syncing outputs & *_output.ipynb to Drive...")
-                    push_live_snapshot(nbformat, nb, root, state="RUNNING", reason=done_msg, push_outputs=True)
+                    is_last = (cell_pos + 1) == total_cells
+                    if is_last:
+                        log(f"[CELL DONE] {{done_msg}} — proceeding directly to final push...")
+                    else:
+                        log(f"[CELL DONE] {{done_msg}} — syncing outputs & *_output.ipynb to Drive...")
+                        push_live_snapshot(nbformat, nb, root, state="RUNNING", reason=done_msg, push_outputs=True)
+                        synced_after_last_cell = True
     except PersistentDeadKernelError as e:
         final_state = "FAILED"
         final_reason = f"Persistent kernel died (likely RAM/CUDA OOM): {{e}}"
@@ -1183,21 +1235,22 @@ def main():
 
         log("[FINAL PUSH] Pushing heavy outputs, *_output.ipynb, audit, and plots...")
         with PUSH_LOCK:
-            push_heavy_outputs(root)
+            if not synced_after_last_cell:
+                push_heavy_outputs(root)
             if os.path.exists(OUT_NB):
                 subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
             if os.path.exists(AUDIT_FILE):
                 subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
                 subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json"], check=False)
                 subprocess.run(["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
-            if os.path.exists(PLOTS_DIR):
+            if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
                 subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
+            log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays alive for next row)")
             write_and_push_status(final_state, final_reason)
         with open(RESULT_FILE, "w", encoding="utf-8") as rf:
             json.dump({{"state": final_state, "reason": final_reason}}, rf)
         if os.path.exists(PID_FILE):
             os.remove(PID_FILE)
-        log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays alive for next row)")
 
 
 if __name__ == "__main__":
