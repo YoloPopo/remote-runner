@@ -1,18 +1,22 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.6.0 — Persistent Kernel + Silent Logs + Non-Overwriting History + 5h Baton Relay).
+Universal Attached Colab Runner for GitHub Actions (v3.6.1 — Persistent Kernel + WebSocket Auto-Reconnect + Silent Logs + 5h Baton Relay).
 
-Upgrades in v3.6.0 over v3.5.2:
-- Persistent Jupyter kernel across separate RUN jobs on the same warm VM:
-    - Spawns a project-scoped detached `ipykernel_launcher` (`/tmp/persistent_kernel_<project>.json`)
-      with `%autoreload 2` enabled so in-memory Python variables, loaded datasets, and GPU tensors
-      persist across single-cell runs while Drive-synced `.py` edits reload automatically.
-    - Supports explicit `RESET:` prefix in `cells` (e.g. `RESET:1` or `RESET:1,3`) whenever you want
-      a fresh kernel without killing the VM.
-    - Disconnects only the ZMQ client channels on exit (`stop_channels()`), keeping the kernel alive
-      in RAM/VRAM until `KILL` / `SAVE_AND_KILL` / idle timeout.
-- Always ensures `/content/.rclone.conf` is uploaded on RUN (fixes warm-VM reuse after `RELAY_TEST`).
-- Keeps all v3.5.2 features: silent public stdout, non-overwriting Drive log archives, zero-gap
-  5h baton relay overlap, `cell_timeout_sec = 0` -> unlimited, and live `Colab_Job_Queue!Config` sync.
+Upgrades in v3.6.1 over v3.6.0:
+- Transient WebSocket drop resilience in `attach_and_relay()`:
+    - Automatically reconnects up to 5 times (5s backoff) if `colab exec` drops with
+      `RuntimeError: Connection was lost.` before `job_result.json` or handoff, keeping
+      the detached VM worker alive well inside Colab's ~60s grace window.
+- Python 3.13-safe hot-reload for persistent kernels:
+    - Replaces IPython `%autoreload 2` (broken on Colab Python 3.13 due to removed stdlib `imp`)
+      with a stdlib `importlib.reload()` hook that reloads only modified `.py` modules inside
+      the project folder before each cell while keeping all RAM/VRAM tensors & variables intact.
+
+Retains all v3.6.0 / v3.5.2 features:
+- Project-scoped persistent Jupyter kernel (`/tmp/persistent_kernel_<project>.json`) across rows.
+- Explicit `RESET:` prefix in `cells` (e.g. `RESET:1`) for manual kernel resets.
+- Unconditional `/content/.rclone.conf` upload on every RUN.
+- Silent public stdout, non-overwriting Drive log archives, 90s-early overlapping 5h baton relay,
+  `cell_timeout_sec = 0` -> unlimited, and live `Colab_Job_Queue!Config` sync.
 """
 
 import datetime
@@ -324,6 +328,7 @@ def build_relay_watch_script(hop: int, handoff_sec: int, ack_token: str = "") ->
 
 PID_FILE = "/tmp/colab_job.pid"
 LOG_FILE = "/tmp/vm_run.log"
+OFFSET_FILE = "/tmp/vm_watch_offset.txt"
 RESULT_FILE = "/tmp/job_result.json"
 ACK_FILE = "/tmp/relay_ack.txt"
 HOP = {hop}
@@ -337,7 +342,15 @@ if ACK_TOKEN:
 
 start = time.time()
 offset = 0
-print(f"[WATCH] Attached hop={{HOP}} watching worker (handoff_sec={{HANDOFF_SEC}})", flush=True)
+if os.path.exists(OFFSET_FILE) and os.path.exists(LOG_FILE):
+    try:
+        saved = int(open(OFFSET_FILE, "r", encoding="utf-8").read().strip())
+        if 0 <= saved <= os.path.getsize(LOG_FILE):
+            offset = saved
+    except Exception:
+        offset = 0
+
+print(f"[WATCH] Attached hop={{HOP}} watching worker (handoff_sec={{HANDOFF_SEC}}, offset={{offset}})", flush=True)
 
 def read_new_log():
     global offset
@@ -350,6 +363,8 @@ def read_new_log():
             if chunk:
                 offset = lf.tell()
                 print(chunk, end="", flush=True)
+                with open(OFFSET_FILE, "w", encoding="utf-8") as of:
+                    of.write(str(offset))
     except Exception:
         pass
 
@@ -382,23 +397,19 @@ while True:
 
 
 def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for_ack: str = ""):
-    watch_py = os.path.abspath("work/_relay_watch.py")
-    with open(watch_py, "w", encoding="utf-8") as f:
-        f.write(build_relay_watch_script(hop, handoff_sec, ack_token=ack_token))
-
     stop_evt = threading.Event()
     handoff_triggered = {"done": False, "token": ""}
     lead_sec = 90  # Dispatch next hop 90s early so it boots & overlaps BEFORE we drop
+    shift_start = time.time()
 
     def host_bg_loop():
-        t0 = time.time()
         last_log_push = time.time()
         while not stop_evt.wait(10):
             now = time.time()
             if now - last_log_push >= 300:
                 push_launch_log_now()
                 last_log_push = now
-            if not handoff_triggered["done"] and (now - t0) >= max(30, handoff_sec - lead_sec):
+            if not handoff_triggered["done"] and (now - shift_start) >= max(30, handoff_sec - lead_sec):
                 tok = f"RLY_{int(time.time())}_H{hop + 1}"
                 handoff_triggered["done"] = True
                 handoff_triggered["token"] = tok
@@ -409,39 +420,64 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
                     "state": "DISPATCHING",
                     "updated_at": utc_now(),
                 })
-                print(f"[RELAY] Reaching handoff ({int(now - t0)}s) — spawning overlapping HOP {hop + 1} early...", flush=True)
+                print(f"[RELAY] Reaching handoff ({int(now - shift_start)}s) — spawning overlapping HOP {hop + 1} early...", flush=True)
                 dispatch_relay_action(hop + 1, tok)
                 push_launch_log_now()
 
     bg = threading.Thread(target=host_bg_loop, daemon=True)
     bg.start()
 
-    exec_timeout = max(handoff_sec + 300, 600)
-    cmd = ["colab", "--config", CONFIG_PATH, "--auth=adc", "exec", "-s", SESSION, "--timeout", str(exec_timeout), "-f", watch_py]
-    print(f"\n>>> {' '.join(cmd)}", flush=True)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-
     job_result = None
     ack_posted = False
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        print(line, end="", flush=True)
-        if ack_token and not ack_posted and f"[RELAY_SOCKET_ACK] token={ack_token}" in line:
-            ack_posted = True
-            write_relay_state({
-                "run_id": run_id_for_ack or RUN_ID,
-                "hop": hop,
-                "relay_token": ack_token,
-                "state": "ACKED",
-                "updated_at": utc_now(),
-            })
+    rc = 0
+    max_reconnects = 5
+
+    for attempt in range(1, max_reconnects + 1):
+        elapsed = int(time.time() - shift_start)
+        remaining_handoff = max(15, handoff_sec - elapsed)
+        watch_py = os.path.abspath("work/_relay_watch.py")
+        with open(watch_py, "w", encoding="utf-8") as f:
+            f.write(build_relay_watch_script(hop, remaining_handoff, ack_token=("" if ack_posted else ack_token)))
+
+        exec_timeout = max(remaining_handoff + 300, 600)
+        cmd = ["colab", "--config", CONFIG_PATH, "--auth=adc", "exec", "-s", SESSION, "--timeout", str(exec_timeout), "-f", watch_py]
+        print(f"\n>>> (attach attempt {attempt}/{max_reconnects}) {' '.join(cmd)}", flush=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            if ack_token and not ack_posted and f"[RELAY_SOCKET_ACK] token={ack_token}" in line:
+                ack_posted = True
+                write_relay_state({
+                    "run_id": run_id_for_ack or RUN_ID,
+                    "hop": hop,
+                    "relay_token": ack_token,
+                    "state": "ACKED",
+                    "updated_at": utc_now(),
+                })
+                push_launch_log_now()
+            if "[JOB_RESULT] " in line:
+                try:
+                    job_result = json.loads(line.split("[JOB_RESULT] ", 1)[1].strip())
+                except Exception:
+                    pass
+        rc = proc.wait()
+
+        if job_result is not None or handoff_triggered["done"] or (time.time() - shift_start) >= handoff_sec:
+            break
+        if rc == 0:
+            break
+
+        if attempt < max_reconnects:
+            print(
+                f"[WATCH RECONNECT] WebSocket dropped (rc={rc}) before job_result.json; "
+                f"re-attaching in 5s ({attempt}/{max_reconnects})...",
+                flush=True,
+            )
             push_launch_log_now()
-        if "[JOB_RESULT] " in line:
-            try:
-                job_result = json.loads(line.split("[JOB_RESULT] ", 1)[1].strip())
-            except Exception:
-                pass
-    rc = proc.wait()
+            time.sleep(5)
+
     stop_evt.set()
     bg.join(timeout=3)
     persist_sessions_now()
@@ -471,7 +507,7 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
         return
 
     if rc != 0:
-        reason = f"Attached watch exited abnormally (rc={rc}) before job_result.json"
+        reason = f"Attached watch exited abnormally (rc={rc}) after {max_reconnects} reconnect attempts"
         print(f"[ATTACHED FAIL] {reason}", flush=True)
         push_host_status("FAILED", reason)
         push_launch_log_now()
@@ -580,6 +616,7 @@ RESULT_FILE = "/tmp/job_result.json"
 RUN_NB = "/tmp/_run.ipynb"
 OUT_NB = "/tmp/_output.ipynb"
 LOG_FILE = "/tmp/vm_run.log"
+OFFSET_FILE = "/tmp/vm_watch_offset.txt"
 PLOTS_DIR = "/tmp/extracted_plots"
 AUDIT_FILE = "/tmp/cell_audit.json"
 STATUS_FILE = "/tmp/run_status.json"
@@ -680,6 +717,30 @@ def _run_silent_code(kc, code, timeout_sec=30):
         pass
 
 
+def _hot_reload_project_modules(kc, root):
+    # Python 3.13-safe module hot-reload (no stdlib `imp` dependency)
+    code = (
+        "import importlib, os, sys\\n"
+        f"_root = os.path.abspath({{root!r}})\\n"
+        "_mtimes = globals().setdefault('_COLAB_MOD_MTIMES', {{}})\\n"
+        "for _name, _mod in list(sys.modules.items()):\\n"
+        "    _f = getattr(_mod, '__file__', None)\\n"
+        "    if not _f or not os.path.exists(_f): continue\\n"
+        "    if not os.path.abspath(_f).startswith(_root): continue\\n"
+        "    _mt = os.path.getmtime(_f)\\n"
+        "    _prev = _mtimes.get(_name)\\n"
+        "    if _prev is None:\\n"
+        "        _mtimes[_name] = _mt\\n"
+        "    elif _mt > _prev:\\n"
+        "        try:\\n"
+        "            importlib.reload(_mod)\\n"
+        "            _mtimes[_name] = _mt\\n"
+        "        except Exception:\\n"
+        "            pass\\n"
+    )
+    _run_silent_code(kc, code, timeout_sec=20)
+
+
 def ensure_persistent_kernel(BlockingKernelClient, root, reset=False):
     if reset:
         kill_persistent_kernel()
@@ -691,9 +752,9 @@ def ensure_persistent_kernel(BlockingKernelClient, root, reset=False):
             kc.load_connection_file(KERNEL_CONN_FILE)
             kc.start_channels()
             kc.wait_for_ready(timeout=20)
-            # Ensure cwd stays at project root if Drive folder exists
             _run_silent_code(kc, f"import os; os.chdir({{root!r}})", timeout_sec=15)
-            log(f"[KERNEL REUSED] Connected to persistent kernel pid={{pid}} (RAM/VRAM state preserved)")
+            _hot_reload_project_modules(kc, root)
+            log(f"[KERNEL REUSED] Connected to persistent kernel pid={{pid}} (RAM/VRAM preserved + modified .py reloaded)")
             return kc, pid
         except Exception as e:
             log(f"[KERNEL REUSE WARN] Existing kernel pid={{pid}} unresponsive ({{e}}); restarting...")
@@ -740,19 +801,8 @@ def ensure_persistent_kernel(BlockingKernelClient, root, reset=False):
     kc.load_connection_file(KERNEL_CONN_FILE)
     kc.start_channels()
     kc.wait_for_ready(timeout=60)
-    # Enable autoreload so Drive-synced .py fixes reload automatically without losing RAM state
-    _run_silent_code(
-        kc,
-        "import os\\n"
-        f"os.chdir({{root!r}})\\n"
-        "try:\\n"
-        "    get_ipython().run_line_magic('load_ext', 'autoreload')\\n"
-        "    get_ipython().run_line_magic('autoreload', '2')\\n"
-        "except Exception:\\n"
-        "    pass\\n",
-        timeout_sec=20,
-    )
-    log(f"[KERNEL BOOT] Started persistent kernel pid={{p.pid}} with autoreload=2")
+    _run_silent_code(kc, f"import os; os.chdir({{root!r}})", timeout_sec=20)
+    log(f"[KERNEL BOOT] Started persistent kernel pid={{p.pid}} (Python 3.13-safe hot-reload ready)")
     return kc, p.pid
 
 
@@ -835,7 +885,6 @@ def execute_cell_on_kernel(kc, kernel_pid, nbformat_mod, cell, timeout_sec):
         elif mtype == "status" and content.get("execution_state") == "idle":
             break
 
-    # Drain matching shell reply
     try:
         shell_deadline = time.time() + 30.0
         while time.time() < shell_deadline:
@@ -1009,10 +1058,11 @@ def background_loop(root, nbformat_mod, nb):
 
 
 def main():
-    if os.path.exists(RESULT_FILE):
-        os.remove(RESULT_FILE)
+    for p in (RESULT_FILE, OFFSET_FILE):
+        if os.path.exists(p):
+            os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.6.0 started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.6.1 started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
@@ -1114,7 +1164,6 @@ def main():
     finally:
         if kc is not None:
             try:
-                # Disconnect client sockets ONLY — keep persistent kernel alive in RAM/VRAM!
                 kc.stop_channels()
             except Exception:
                 pass
@@ -1190,7 +1239,7 @@ def run_relay_test():
     with open(launch_py, "w", encoding="utf-8") as f:
         f.write(
             "import os, subprocess\n"
-            "for p in ('/tmp/job_result.json', '/tmp/relay_ack.txt'):\n"
+            "for p in ('/tmp/job_result.json', '/tmp/relay_ack.txt', '/tmp/vm_watch_offset.txt'):\n"
             "    if os.path.exists(p): os.remove(p)\n"
             f"open('/tmp/_relay_test_worker.py', 'w').write({worker_code!r})\n"
             "p = subprocess.Popen(['python3', '/tmp/_relay_test_worker.py'], start_new_session=True)\n"
@@ -1347,7 +1396,6 @@ def main():
     with open(vm_exec_path, "w", encoding="utf-8") as f:
         f.write(build_vm_exec_script(selected_cells, is_fresh_vm=is_fresh_vm, reset_kernel=reset_kernel))
 
-    # Always ensure .rclone.conf is present on the VM (prevents missing config after RELAY_TEST reuse)
     run_colab("upload", "-s", SESSION, RCLONE_CONF_PATH, "/content/.rclone.conf")
     run_colab("upload", "-s", SESSION, nb_run, "/tmp/_run.ipynb")
     run_colab("upload", "-s", SESSION, vm_exec_path, "/tmp/_vm_exec.py")
@@ -1356,7 +1404,7 @@ def main():
     with open(launcher_py, "w", encoding="utf-8") as f:
         f.write(
             "import os, subprocess, sys\n"
-            "for p in ('/tmp/job_result.json', '/tmp/relay_ack.txt'):\n"
+            "for p in ('/tmp/job_result.json', '/tmp/relay_ack.txt', '/tmp/vm_watch_offset.txt'):\n"
             "    if os.path.exists(p): os.remove(p)\n"
             "p = subprocess.Popen([sys.executable, '-u', '/tmp/_vm_exec.py'], "
             "stdout=open('/tmp/vm_exec_boot.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
