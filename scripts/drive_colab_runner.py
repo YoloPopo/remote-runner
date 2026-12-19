@@ -1,5 +1,5 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.5.1 — Silent Logs + Non-Overwriting History + 5h Baton Relay).
+Universal Attached Colab Runner for GitHub Actions (v3.5.2 — Silent Logs + Non-Overwriting History + 5h Baton Relay).
 
 Fixes over v3.5:
 - Non-overwriting Drive log history:
@@ -267,7 +267,7 @@ def dispatch_relay_action(hop: int, relay_token: str) -> bool:
             "notebook_name": NOTEBOOK_NAME,
             "cells": f"HOP:{hop}:{relay_token}",
             "gpu": GPU_TYPE,
-            "high_mem": HIGH_MEM,
+            "high_mem": "true" if HIGH_MEM else "false",
             "timeout": str(CELL_TIMEOUT),
             "sync_subfolders": SYNC_SUBFOLDERS_RAW,
             "sync_interval_sec": str(SYNC_INTERVAL_SEC),
@@ -373,7 +373,7 @@ while True:
             alive = False
     if not alive and (time.time() - start) > 10:
         read_new_log()
-        print("\\n[JOB_RESULT] {{\"state\": \"FAILED\", \"reason\": \"Worker PID exited without writing job_result.json\"}}", flush=True)
+        print('\\n[JOB_RESULT] ' + json.dumps({{'state': 'FAILED', 'reason': 'Worker PID exited without writing job_result.json'}}), flush=True)
         break
     if (time.time() - start) >= HANDOFF_SEC:
         print(f"\\n[RELAY_HANDOFF_DUE] hop={{HOP}} elapsed={{int(time.time()-start)}}s", flush=True)
@@ -751,7 +751,7 @@ def main():
     if os.path.exists(RESULT_FILE):
         os.remove(RESULT_FILE)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Relay-capable VM worker v3.5.1 started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Relay-capable VM worker v3.5.2 started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
