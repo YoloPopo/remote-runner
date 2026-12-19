@@ -1,5 +1,12 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.8.0 — Zero-rclone Pure-Python Drive v3 API on VM + Stay-Attached 45-Min Idle Loop + Persistent Kernel).
+Universal Attached Colab Runner for GitHub Actions (v3.8.1 — ABORT_BATCH + 10-Min/Per-Cell PROGRESS Events + Pure-Python Drive v3 API + 45-Min Warm Idle Loop).
+
+Upgrades in v3.8.1 over v3.8.0:
+- Adds `cmd: "ABORT_BATCH"` (also accepts `"ABORT"` / `"CANCEL_BATCH"`) via `_colab_runner/next_cmd.json`:
+    - Polled every 20s mid-cell and between every cell in a batch.
+    - Cleanly interrupts an active cell via SIGINT (or halts before the next cell), pushes completed outputs/audit, emits `ABORTED` `[COLAB_JOB_EVENT]`, and keeps the persistent kernel warm (RAM/VRAM preserved) in the 45-min idle loop.
+- Adds `[COLAB_JOB_EVENT] ... | PROGRESS` notifications:
+    - Fired automatically right after every intermediate cell finishes and syncs to Drive, AND every `PROGRESS_NOTIFY_SEC` (default 600s = 10 min) during long-running cells after a fresh heavy Drive sync, so Gemini can inspect outputs and decide whether to continue, debug, or send `ABORT_BATCH`.
 
 Upgrades in v3.8.0 over v3.7.0:
 - Eliminates `rclone` completely from inside the Colab GPU VM (resolves Dec 2026 Colab
@@ -72,6 +79,7 @@ PROBE_TIMEOUT_SEC = int(os.environ.get("PROBE_TIMEOUT_SEC", "30") or "30")
 SURVIVAL_INTERVALS_RAW = os.environ.get("SURVIVAL_INTERVALS_MIN", "0.5,1,2,3,4").strip() or "0.5,1,2,3,4"
 IDLE_TIMEOUT_MIN = int(os.environ.get("IDLE_TIMEOUT_MIN", "45") or "45")
 IDLE_POLL_SEC = int(os.environ.get("IDLE_POLL_SEC", "5") or "5")
+PROGRESS_NOTIFY_SEC = int(os.environ.get("PROGRESS_NOTIFY_SEC", "600") or "600")
 NOTIFY_RELAY_URL = os.environ.get("NOTIFY_RELAY_URL", "").strip()
 NOTIFY_RELAY_SECRET = os.environ.get("NOTIFY_RELAY_SECRET", "").strip()
 NOTIFY_TO = os.environ.get("NOTIFY_TO", "").strip()
@@ -270,8 +278,10 @@ def send_job_event_email(status: str, folder: str, notebook: str, cells: str, ru
         return False
     run_url = f"https://github.com/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}" if GITHUB_REPOSITORY else ""
     now_iso = utc_now()
-    subject = f"[COLAB_JOB_EVENT] {folder or ACTION} | cells={cells} | {status}"
+    project = (folder or "").strip("/").split("/")[-1] or ACTION
+    subject = f"[COLAB_JOB_EVENT] [{project}] cells={cells} | {status}"
     body = "\n".join([
+        f"project: {project}",
         f"action: {ACTION}",
         f"status: {status}",
         f"drive_folder: {folder}",
@@ -298,7 +308,7 @@ def send_job_event_email(status: str, folder: str, notebook: str, cells: str, ru
         urllib.request.urlopen(req, timeout=20).read()
         with open(NOTIFIED_MARKER, "w", encoding="utf-8") as mf:
             mf.write(f"{run_id}:{status}:{now_iso}\n")
-        print(f"[NOTIFY] Sent [COLAB_JOB_EVENT] status={status} cells={cells} run_id={run_id}", flush=True)
+        print(f"[NOTIFY] Sent [COLAB_JOB_EVENT] project={project} status={status} cells={cells} run_id={run_id}", flush=True)
         return True
     except Exception as e:
         print(f"[NOTIFY WARN] Failed to send email: {e}", flush=True)
@@ -1322,6 +1332,7 @@ def build_vm_exec_script(selected_cells: list[int], is_fresh_vm: bool, reset_ker
         "reset_kernel": reset_kernel,
         "idle_timeout_sec": IDLE_TIMEOUT_MIN * 60,
         "idle_poll_sec": IDLE_POLL_SEC,
+        "progress_notify_sec": PROGRESS_NOTIFY_SEC,
     }
 
     return f'''import base64
@@ -1782,19 +1793,80 @@ def push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason="", push_
         write_and_push_status(state, reason)
 
 
+CMD_STATE = {{"last_cmd_id": "", "abort_cmd_id": "", "abort_reason": "", "kernel_pid": None}}
+ABORT_EVENT = threading.Event()
+PROGRESS_LOCK = threading.Lock()
+LAST_PROGRESS_NOTIFY = 0.0
+
+
+def _emit_job_event(state, reason="", folder=None, notebook=None, cells=None, run_id=None):
+    ev = {{
+        "state": state,
+        "drive_folder": folder or CFG["drive_folder"],
+        "notebook": notebook or CFG["notebook_name"],
+        "cells": cells or CFG["cells_spec"],
+        "run_id": run_id or CFG["run_id"],
+        "reason": reason,
+    }}
+    log(f"[IDLE_JOB_EVENT] {{json.dumps(ev)}}")
+
+
+def _check_abort_cmd(interrupt_if_running=True):
+    if ABORT_EVENT.is_set():
+        return True
+    try:
+        tmp_path = "/tmp/_abort_poll_cmd.json"
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        if DRIVE.copyto_download("_colab_runner/next_cmd.json", tmp_path) and os.path.exists(tmp_path):
+            cmd_obj = json.load(open(tmp_path, "r", encoding="utf-8"))
+            cmd_id = str(cmd_obj.get("cmd_id", "")).strip()
+            cmd_type = str(cmd_obj.get("cmd", "")).strip().upper()
+            if cmd_id and cmd_id != CMD_STATE["last_cmd_id"] and cmd_type in ("ABORT_BATCH", "ABORT", "CANCEL_BATCH"):
+                CMD_STATE["last_cmd_id"] = cmd_id
+                CMD_STATE["abort_cmd_id"] = cmd_id
+                CMD_STATE["abort_reason"] = str(cmd_obj.get("reason", "")).strip() or f"Aborted by next_cmd ({{cmd_id}})"
+                ABORT_EVENT.set()
+                log(f"[ABORT_BATCH] Received {{cmd_type}} (cmd_id={{cmd_id}}): {{CMD_STATE['abort_reason']}}")
+                kpid = CMD_STATE.get("kernel_pid")
+                if interrupt_if_running and kpid and _pid_alive(kpid):
+                    try:
+                        log(f"[ABORT_BATCH] Sending SIGINT to persistent kernel pid={{kpid}} (preserving RAM/VRAM)...")
+                        os.kill(int(kpid), signal.SIGINT)
+                    except Exception as ie:
+                        log(f"[ABORT_BATCH WARN] SIGINT failed: {{ie}}")
+                return True
+    except Exception as e:
+        log(f"[ABORT_POLL WARN] {{e}}")
+    return False
+
+
 def background_loop(root, nbformat_mod, nb):
+    global LAST_PROGRESS_NOTIFY
     last_lease = time.time()
     last_heavy = time.time()
+    with PROGRESS_LOCK:
+        LAST_PROGRESS_NOTIFY = time.time()
     snap_sec = max(30, int(CFG.get("snapshot_interval_sec", 300)))
+    notify_sec = max(0, int(CFG.get("progress_notify_sec", 600)))
     while not STOP_EVENT.wait(20):
+        if _check_abort_cmd(interrupt_if_running=True):
+            continue
         now = time.time()
-        if now - last_lease >= snap_sec:
-            push_heavy = CFG["sync_interval_sec"] > 0 and (now - last_heavy) >= CFG["sync_interval_sec"]
-            log(f"[PERIODIC SYNC {{snap_sec}}s] Pushing live snapshot (heavy={{push_heavy}})...")
+        with PROGRESS_LOCK:
+            last_pn = LAST_PROGRESS_NOTIFY
+        need_notify = notify_sec > 0 and (now - last_pn) >= notify_sec
+        if (now - last_lease >= snap_sec) or need_notify:
+            push_heavy = need_notify or (CFG["sync_interval_sec"] > 0 and (now - last_heavy) >= CFG["sync_interval_sec"])
+            log(f"[PERIODIC SYNC {{snap_sec}}s] Pushing live snapshot (heavy={{push_heavy}}, notify={{need_notify}})...")
             push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason=CURRENT_REASON, push_outputs=push_heavy)
             last_lease = now
             if push_heavy:
                 last_heavy = now
+            if need_notify:
+                with PROGRESS_LOCK:
+                    LAST_PROGRESS_NOTIFY = now
+                _emit_job_event("PROGRESS", f"{{notify_sec // 60}}m Drive sync — {{CURRENT_REASON}}")
 
 
 def main():
@@ -1802,7 +1874,7 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.8.0 (pure-Python Drive v3 API, stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.8.1 (ABORT_BATCH + 10m/cell PROGRESS + pure-Python Drive v3 API, stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
@@ -1914,7 +1986,11 @@ def main():
         return sel, rst
 
     def _run_one_job(cur_nb_path, cur_run_id, cur_cells_spec, cur_reset, cur_folder, cur_nb_name):
-        global STOP_EVENT
+        global STOP_EVENT, LAST_PROGRESS_NOTIFY
+        ABORT_EVENT.clear()
+        CMD_STATE["abort_cmd_id"] = ""
+        CMD_STATE["abort_reason"] = ""
+        CMD_STATE["kernel_pid"] = None
         CFG["run_id"] = cur_run_id
         CFG["cells_spec"] = cur_cells_spec
         CFG["reset_kernel"] = cur_reset
@@ -1939,7 +2015,13 @@ def main():
                 log("[KERNEL RESET] Done (no cells requested).")
             else:
                 kc, kernel_pid = ensure_persistent_kernel(BlockingKernelClient, root, reset=cur_reset)
+                CMD_STATE["kernel_pid"] = kernel_pid
                 for cell_pos, cell in enumerate(nb.cells):
+                    if _check_abort_cmd(interrupt_if_running=False):
+                        final_state = "ABORTED"
+                        final_reason = CMD_STATE["abort_reason"] or f"Aborted before cell {{cell_pos + 1}}/{{total_cells}}"
+                        log(f"[ABORT_BATCH] Stopping batch cleanly before cell {{cell_pos + 1}}/{{total_cells}} (kernel pid={{kernel_pid}} preserved).")
+                        break
                     synced_after_last_cell = False
                     orig_idx = cell.get("metadata", {{}}).get("orig_code_cell_index", cell_pos + 1)
                     step_msg = f"Running cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}}) [kernel pid={{kernel_pid}}]"
@@ -1956,20 +2038,29 @@ def main():
                             log(f"[CELL DONE] {{done_msg}} — syncing outputs & *_output.ipynb to Drive...")
                             push_live_snapshot(nbformat, nb, root, state="RUNNING", reason=done_msg, push_outputs=True)
                             synced_after_last_cell = True
+                            with PROGRESS_LOCK:
+                                LAST_PROGRESS_NOTIFY = time.time()
+                            _emit_job_event("PROGRESS", f"{{done_msg}} — outputs synced to Drive (inspect/continue/abort)")
         except PersistentDeadKernelError as e:
             final_state = "FAILED"
             final_reason = f"Persistent kernel died (likely RAM/CUDA OOM): {{e}}"
             log(f"[OOM/DEAD KERNEL] {{final_reason}}")
             kill_persistent_kernel()
         except PersistentCellError as e:
-            final_state = "FAILED"
-            final_reason = str(e)[:500]
-            log(f"[CELL ERROR] {{final_reason}}")
+            if ABORT_EVENT.is_set():
+                final_state = "ABORTED"
+                final_reason = CMD_STATE["abort_reason"] or "Aborted mid-cell via ABORT_BATCH"
+                log(f"[ABORT_BATCH] Interrupted active cell cleanly (kernel pid={{kernel_pid}} preserved): {{final_reason}}")
+            else:
+                final_state = "FAILED"
+                final_reason = str(e)[:500]
+                log(f"[CELL ERROR] {{final_reason}}")
         except Exception as e:
             final_state = "FAILED"
             final_reason = f"{{type(e).__name__}}: {{e}}"
             log(f"[UNEXPECTED ERROR] {{final_reason}}\\n{{traceback.format_exc()}}")
         finally:
+            CMD_STATE["kernel_pid"] = None
             if kc is not None:
                 try:
                     kc.stop_channels()
@@ -1981,7 +2072,7 @@ def main():
                 with PUSH_LOCK:
                     nbformat.write(nb, OUT_NB)
                     report = audit_and_extract_plots(nb)
-                if report["failed_cells"] or report["unexecuted_cells"]:
+                if final_state != "ABORTED" and (report["failed_cells"] or report["unexecuted_cells"]):
                     final_state = "FAILED"
                     if not final_reason:
                         final_reason = f"failed={{len(report['failed_cells'])}} unexecuted={{len(report['unexecuted_cells'])}}"
@@ -2011,12 +2102,11 @@ def main():
     idle_timeout_sec = max(0, int(CFG.get("idle_timeout_sec", 2700)))
     idle_poll_sec = max(3, int(CFG.get("idle_poll_sec", 5)))
     next_cmd_local = "/tmp/next_cmd.json"
-    last_cmd_id = ""
     try:
         if os.path.exists(next_cmd_local):
             os.remove(next_cmd_local)
         if DRIVE.copyto_download("_colab_runner/next_cmd.json", next_cmd_local) and os.path.exists(next_cmd_local):
-            last_cmd_id = str(json.load(open(next_cmd_local, "r", encoding="utf-8")).get("cmd_id", ""))
+            CMD_STATE["last_cmd_id"] = str(json.load(open(next_cmd_local, "r", encoding="utf-8")).get("cmd_id", ""))
     except Exception:
         pass
 
@@ -2055,8 +2145,11 @@ def main():
                     cmd_obj = json.load(open(next_cmd_local, "r", encoding="utf-8"))
                     cmd_id = str(cmd_obj.get("cmd_id", "")).strip()
                     cmd_type = str(cmd_obj.get("cmd", "")).strip().upper()
-                    if cmd_id and cmd_id != last_cmd_id:
-                        last_cmd_id = cmd_id
+                    if cmd_id and cmd_id != CMD_STATE["last_cmd_id"]:
+                        CMD_STATE["last_cmd_id"] = cmd_id
+                        if cmd_type in ("ABORT_BATCH", "ABORT", "CANCEL_BATCH"):
+                            log(f"[NEXT_CMD] Received {{cmd_type}} (cmd_id={{cmd_id}}) while idle — kernel remains warm.")
+                            continue
                         if cmd_type in ("STOP", "KILL", "SAVE_AND_KILL"):
                             log(f"[NEXT_CMD] Received {{cmd_type}} (cmd_id={{cmd_id}}); pushing final sync and exiting.")
                             with PUSH_LOCK:
