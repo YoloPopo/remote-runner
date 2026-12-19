@@ -1,5 +1,14 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.7.0 — Stay-Attached 45-Min Idle Loop + Persistent Kernel + Instant Per-Cell Email Relay).
+Universal Attached Colab Runner for GitHub Actions (v3.8.0 — Zero-rclone Pure-Python Drive v3 API on VM + Stay-Attached 45-Min Idle Loop + Persistent Kernel).
+
+Upgrades in v3.8.0 over v3.7.0:
+- Eliminates `rclone` completely from inside the Colab GPU VM (resolves Dec 2026 Colab
+  anti-abuse GPU revocation triggered by `rclone` transfers inside VMs; github.com/googlecolab/google-colab-cli#364).
+- Host (GitHub Actions) still uses `rclone` normally; before launching or relaying, the host
+  refreshes the `[gdrive]` OAuth token from `RCLONE_CONF` and uploads `/tmp/_gdrive_oauth.json`
+  + `/tmp/_gdrive_client.py` (pure Python stdlib Google Drive v3 REST API client) to the VM.
+- `host_bg_loop()` refreshes and re-uploads `/tmp/_gdrive_oauth.json` every 35 minutes so
+  long multi-hour runs never hit OAuth token expiry even without custom client_id/secret.
 
 Upgrades in v3.6.1 over v3.6.0:
 - Transient WebSocket drop resilience in `attach_and_relay()`:
@@ -19,6 +28,7 @@ Retains all v3.6.0 / v3.5.2 features:
   `cell_timeout_sec = 0` -> unlimited, and live `Colab_Job_Queue!Config` sync.
 """
 
+import configparser
 import datetime
 import json
 import os
@@ -463,6 +473,608 @@ while True:
 '''
 
 
+
+GDRIVE_OAUTH_LOCAL = os.path.abspath("work/_gdrive_oauth.json")
+GDRIVE_CLIENT_LOCAL = os.path.abspath("work/_gdrive_client.py")
+
+
+def extract_gdrive_oauth_from_rclone_conf(conf_path: str = RCLONE_CONF_PATH, refresh_via_rclone: bool = True) -> dict:
+    # Refresh (via host rclone) and extract [gdrive] OAuth credentials from rclone.conf.
+    if refresh_via_rclone and os.path.exists(conf_path):
+        try:
+            subprocess.run(
+                ["rclone", "--config", conf_path, "about", "gdrive:", "--json"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception as e:
+            print(f"[OAUTH WARN] Host rclone token refresh check failed: {e}", flush=True)
+
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(conf_path, encoding="utf-8")
+    sec_name = None
+    for s in cp.sections():
+        if s.strip().lower() == "gdrive":
+            sec_name = s
+            break
+    if sec_name is None:
+        raise RuntimeError(f"Section [gdrive] not found in {conf_path}")
+    sec = cp[sec_name]
+    tok_raw = sec.get("token", "").strip()
+    if not tok_raw:
+        raise RuntimeError(f"No 'token' field in [{sec_name}] of {conf_path}")
+    tok = json.loads(tok_raw)
+    return {
+        "access_token": tok.get("access_token", ""),
+        "token_type": tok.get("token_type", "Bearer"),
+        "refresh_token": tok.get("refresh_token", ""),
+        "expiry": tok.get("expiry", ""),
+        "client_id": sec.get("client_id", "").strip(),
+        "client_secret": sec.get("client_secret", "").strip(),
+        "root_folder_id": sec.get("root_folder_id", "").strip() or "root",
+        "team_drive": sec.get("team_drive", "").strip(),
+        "updated_at": utc_now(),
+    }
+
+
+def build_gdrive_client_script() -> str:
+    # Return a self-contained pure-Python stdlib Google Drive v3 REST API client for the VM.
+    return r'''import concurrent.futures
+import datetime
+import fnmatch
+import json
+import mimetypes
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DRIVE_API = "https://www.googleapis.com/drive/v3"
+UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+CHUNK_SIZE = 8 * 1024 * 1024  # 8 MB resumable upload/download chunks
+
+
+def _parse_rfc3339(ts: str) -> float:
+    if not ts:
+        return 0.0
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _format_rfc3339(epoch: float) -> str:
+    dt = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _escape_q(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _matches_any(rel_posix: str, patterns) -> bool:
+    if not patterns:
+        return False
+    name = os.path.basename(rel_posix)
+    for pat in patterns:
+        p = pat.strip()
+        if not p:
+            continue
+        if p.endswith("/**"):
+            prefix = p[:-3].rstrip("/")
+            if rel_posix == prefix or rel_posix.startswith(prefix + "/"):
+                return True
+        elif "/" in p:
+            if fnmatch.fnmatch(rel_posix, p):
+                return True
+        else:
+            if fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_posix, p):
+                return True
+    return False
+
+
+class DriveClient:
+    # Pure-Python stdlib Google Drive v3 client.
+
+    def __init__(self, oauth_path: str = "/tmp/_gdrive_oauth.json"):
+        self.oauth_path = oauth_path
+        self._lock = threading.Lock()
+        self._folder_cache: dict[str, str] = {}
+        self._oauth_mtime = 0.0
+        self._creds: dict = {}
+        self._load_creds(force=True)
+
+    def _load_creds(self, force: bool = False) -> None:
+        if not os.path.exists(self.oauth_path):
+            return
+        mt = os.path.getmtime(self.oauth_path)
+        if not force and mt <= self._oauth_mtime and self._creds.get("access_token"):
+            return
+        with open(self.oauth_path, "r", encoding="utf-8") as f:
+            self._creds = json.load(f)
+        self._oauth_mtime = mt
+        root_id = self._creds.get("root_folder_id") or "root"
+        self._folder_cache[""] = root_id
+
+    def _refresh_access_token(self) -> bool:
+        with self._lock:
+            old_tok = self._creds.get("access_token", "")
+            self._load_creds(force=True)
+            if self._creds.get("access_token", "") and self._creds.get("access_token") != old_tok:
+                return True
+            cid = self._creds.get("client_id", "")
+            csec = self._creds.get("client_secret", "")
+            rtok = self._creds.get("refresh_token", "")
+            if not (cid and csec and rtok):
+                return False
+            body = urllib.parse.urlencode({
+                "client_id": cid,
+                "client_secret": csec,
+                "refresh_token": rtok,
+                "grant_type": "refresh_token",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                TOKEN_URL,
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if data.get("access_token"):
+                    self._creds["access_token"] = data["access_token"]
+                    exp_in = int(data.get("expires_in", 3600))
+                    self._creds["expiry"] = _format_rfc3339(time.time() + exp_in - 60)
+                    return True
+            except Exception:
+                return False
+            return False
+
+    def _get_token(self) -> str:
+        with self._lock:
+            self._load_creds(force=False)
+            exp = _parse_rfc3339(self._creds.get("expiry", ""))
+            tok = self._creds.get("access_token", "")
+        if not tok or (exp > 0 and time.time() >= exp - 120):
+            self._refresh_access_token()
+            with self._lock:
+                tok = self._creds.get("access_token", "")
+        return tok
+
+    def _request(self, method: str, url: str, *, data=None, headers=None, timeout: int = 60, stream: bool = False):
+        hdrs = dict(headers or {})
+        last_err = None
+        for attempt in range(6):
+            tok = self._get_token()
+            hdrs["Authorization"] = f"Bearer {tok}"
+            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+            try:
+                resp = urllib.request.urlopen(req, timeout=timeout)
+                if stream:
+                    return resp
+                raw = resp.read()
+                resp_headers = dict(resp.headers.items())
+                status = resp.status
+                resp.close()
+                return status, resp_headers, raw
+            except urllib.error.HTTPError as e:
+                code = e.code
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")[:300]
+                except Exception:
+                    pass
+                if code == 401 and attempt < 3:
+                    self._refresh_access_token()
+                    time.sleep(1.5 * (attempt + 1))
+                    last_err = e
+                    continue
+                if code in (429, 500, 502, 503, 504) or (code == 403 and "rateLimit" in err_body):
+                    time.sleep(min(30, 1.5 * (2 ** attempt)))
+                    last_err = e
+                    continue
+                raise RuntimeError(f"Drive API HTTP {code} on {method} {url}: {err_body}") from e
+            except Exception as e:
+                last_err = e
+                if attempt < 5:
+                    time.sleep(min(20, 1.5 * (2 ** attempt)))
+                    continue
+                raise
+        raise last_err
+
+    def _list_children(self, parent_id: str) -> list[dict]:
+        items = []
+        page_token = None
+        while True:
+            q = f"'{_escape_q(parent_id)}' in parents and trashed = false"
+            params = {
+                "q": q,
+                "fields": "nextPageToken, files(id, name, mimeType, size, modifiedTime)",
+                "pageSize": "1000",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            url = f"{DRIVE_API}/files?{urllib.parse.urlencode(params)}"
+            _, _, raw = self._request("GET", url)
+            payload = json.loads(raw.decode("utf-8"))
+            items.extend(payload.get("files", []))
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        return items
+
+    def _find_child(self, parent_id: str, name: str, is_folder: bool | None = None) -> dict | None:
+        q = f"'{_escape_q(parent_id)}' in parents and name = '{_escape_q(name)}' and trashed = false"
+        if is_folder is True:
+            q += f" and mimeType = '{FOLDER_MIME}'"
+        elif is_folder is False:
+            q += f" and mimeType != '{FOLDER_MIME}'"
+        params = {
+            "q": q,
+            "fields": "files(id, name, mimeType, size, modifiedTime)",
+            "orderBy": "modifiedTime desc",
+            "pageSize": "5",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        url = f"{DRIVE_API}/files?{urllib.parse.urlencode(params)}"
+        _, _, raw = self._request("GET", url)
+        files = json.loads(raw.decode("utf-8")).get("files", [])
+        return files[0] if files else None
+
+    def _create_folder(self, parent_id: str, name: str) -> str:
+        meta = json.dumps({
+            "name": name,
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id],
+        }).encode("utf-8")
+        url = f"{DRIVE_API}/files?fields=id&supportsAllDrives=true"
+        _, _, raw = self._request("POST", url, data=meta, headers={"Content-Type": "application/json; charset=UTF-8"})
+        return json.loads(raw.decode("utf-8"))["id"]
+
+    def resolve_folder(self, remote_path: str, create: bool = False) -> str | None:
+        norm = "/".join(p for p in remote_path.strip("/").split("/") if p)
+        with self._lock:
+            if norm in self._folder_cache:
+                return self._folder_cache[norm]
+            cur_id = self._folder_cache.get("", self._creds.get("root_folder_id") or "root")
+
+        if not norm:
+            return cur_id
+
+        built = ""
+        for part in norm.split("/"):
+            built = f"{built}/{part}" if built else part
+            with self._lock:
+                cached = self._folder_cache.get(built)
+            if cached:
+                cur_id = cached
+                continue
+            found = self._find_child(cur_id, part, is_folder=True)
+            if found:
+                cur_id = found["id"]
+            elif create:
+                cur_id = self._create_folder(cur_id, part)
+            else:
+                return None
+            with self._lock:
+                self._folder_cache[built] = cur_id
+        return cur_id
+
+    def _upload_file_to_parent(self, local_path: str, parent_id: str, remote_name: str, existing_id: str | None = None) -> str:
+        total_size = os.path.getsize(local_path)
+        mtime_iso = _format_rfc3339(os.path.getmtime(local_path))
+        mime, _ = mimetypes.guess_type(remote_name)
+        mime = mime or "application/octet-stream"
+
+        meta = {"name": remote_name, "modifiedTime": mtime_iso}
+        if existing_id:
+            init_url = f"{UPLOAD_API}/files/{existing_id}?uploadType=resumable&supportsAllDrives=true"
+            init_method = "PATCH"
+        else:
+            meta["parents"] = [parent_id]
+            init_url = f"{UPLOAD_API}/files?uploadType=resumable&supportsAllDrives=true"
+            init_method = "POST"
+
+        init_headers = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime,
+            "X-Upload-Content-Length": str(total_size),
+        }
+        _, resp_headers, _ = self._request(
+            init_method,
+            init_url,
+            data=json.dumps(meta).encode("utf-8"),
+            headers=init_headers,
+            timeout=60,
+        )
+        session_url = None
+        for k, v in resp_headers.items():
+            if k.lower() == "location":
+                session_url = v
+                break
+        if not session_url:
+            raise RuntimeError(f"Drive resumable upload did not return Location header for {remote_name}")
+
+        if total_size == 0:
+            _, _, raw = self._request(
+                "PUT",
+                session_url,
+                data=b"",
+                headers={"Content-Type": mime, "Content-Length": "0"},
+                timeout=60,
+            )
+            return json.loads(raw.decode("utf-8")).get("id", existing_id or "")
+
+        with open(local_path, "rb") as f:
+            offset = 0
+            while offset < total_size:
+                chunk = f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                end = offset + len(chunk) - 1
+                ch_headers = {
+                    "Content-Type": mime,
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                }
+                last_err = None
+                for attempt in range(5):
+                    req = urllib.request.Request(session_url, data=chunk, headers=ch_headers, method="PUT")
+                    try:
+                        with urllib.request.urlopen(req, timeout=180) as resp:
+                            body = resp.read()
+                            if resp.status in (200, 201):
+                                return json.loads(body.decode("utf-8")).get("id", existing_id or "")
+                        break
+                    except urllib.error.HTTPError as e:
+                        if e.code == 308:
+                            break
+                        if e.code in (429, 500, 502, 503, 504):
+                            time.sleep(min(20, 1.5 * (2 ** attempt)))
+                            last_err = e
+                            continue
+                        raise
+                    except Exception as e:
+                        last_err = e
+                        if attempt < 4:
+                            time.sleep(min(20, 1.5 * (2 ** attempt)))
+                            continue
+                        raise
+                else:
+                    if last_err:
+                        raise last_err
+                offset = end + 1
+        return existing_id or ""
+
+    def copyto_upload(self, local_path: str, remote_path: str) -> bool:
+        if not os.path.exists(local_path):
+            return False
+        norm = "/".join(p for p in remote_path.strip("/").split("/") if p)
+        if "/" in norm:
+            parent_rel, fname = norm.rsplit("/", 1)
+        else:
+            parent_rel, fname = "", norm
+        parent_id = self.resolve_folder(parent_rel, create=True)
+        existing = self._find_child(parent_id, fname, is_folder=False)
+        self._upload_file_to_parent(local_path, parent_id, fname, existing_id=(existing["id"] if existing else None))
+        return True
+
+    def _download_file_by_id(self, file_id: str, local_path: str, remote_mtime: float = 0.0) -> bool:
+        os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
+        tmp_path = f"{local_path}.part.{threading.get_ident()}"
+        url = f"{DRIVE_API}/files/{file_id}?alt=media&supportsAllDrives=true"
+        try:
+            resp = self._request("GET", url, timeout=180, stream=True)
+            with resp, open(tmp_path, "wb") as out:
+                while True:
+                    chunk = resp.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            os.replace(tmp_path, local_path)
+            if remote_mtime > 0:
+                try:
+                    os.utime(local_path, (remote_mtime, remote_mtime))
+                except Exception:
+                    pass
+            return True
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+            raise
+
+    def copyto_download(self, remote_path: str, local_path: str) -> bool:
+        norm = "/".join(p for p in remote_path.strip("/").split("/") if p)
+        if "/" in norm:
+            parent_rel, fname = norm.rsplit("/", 1)
+        else:
+            parent_rel, fname = "", norm
+        parent_id = self.resolve_folder(parent_rel, create=False)
+        if not parent_id:
+            return False
+        found = self._find_child(parent_id, fname, is_folder=False)
+        if not found:
+            return False
+        rmt = _parse_rfc3339(found.get("modifiedTime", ""))
+        return self._download_file_by_id(found["id"], local_path, remote_mtime=rmt)
+
+    def copy_download_dir(
+        self,
+        remote_dir: str,
+        local_dir: str,
+        *,
+        max_depth: int | None = None,
+        includes=None,
+        excludes=None,
+        update: bool = True,
+        workers: int = 4,
+    ) -> int:
+        root_id = self.resolve_folder(remote_dir, create=False)
+        if not root_id:
+            return 0
+        os.makedirs(local_dir, exist_ok=True)
+        tasks = []
+
+        def _walk(fid: str, rel_prefix: str, depth: int):
+            for item in self._list_children(fid):
+                name = item["name"]
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                mime = item.get("mimeType", "")
+                if mime == FOLDER_MIME:
+                    if excludes and _matches_any(rel, excludes):
+                        continue
+                    if max_depth is None or depth < max_depth:
+                        _walk(item["id"], rel, depth + 1)
+                    continue
+                if mime.startswith("application/vnd.google-apps."):
+                    continue
+                if excludes and _matches_any(rel, excludes):
+                    continue
+                if includes and not _matches_any(rel, includes):
+                    continue
+                dst = os.path.join(local_dir, *rel.split("/"))
+                rmt = _parse_rfc3339(item.get("modifiedTime", ""))
+                rsize = int(item.get("size", -1))
+                if update and os.path.exists(dst):
+                    lmt = os.path.getmtime(dst)
+                    lsize = os.path.getsize(dst)
+                    if lmt >= rmt - 2.0 and (rsize < 0 or lsize == rsize):
+                        continue
+                tasks.append((item["id"], dst, rmt))
+
+        _walk(root_id, "", 1)
+        if not tasks:
+            return 0
+        done = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = [ex.submit(self._download_file_by_id, fid, dst, rmt) for fid, dst, rmt in tasks]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    if fut.result():
+                        done += 1
+                except Exception:
+                    pass
+        return done
+
+    def copy_upload_dir(
+        self,
+        local_dir: str,
+        remote_dir: str,
+        *,
+        excludes=None,
+        update: bool = True,
+        workers: int = 4,
+    ) -> int:
+        if not os.path.exists(local_dir):
+            return 0
+        base_remote = "/".join(p for p in remote_dir.strip("/").split("/") if p)
+        tasks = []
+        for cur_root, dirnames, filenames in os.walk(local_dir):
+            rel_dir = os.path.relpath(cur_root, local_dir).replace("\\", "/")
+            if rel_dir == ".":
+                rel_dir = ""
+            # Prune excluded subdirectories
+            kept_dirs = []
+            for d in dirnames:
+                d_rel = f"{rel_dir}/{d}" if rel_dir else d
+                if excludes and _matches_any(d_rel, excludes):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
+            if not filenames:
+                continue
+            r_dir = f"{base_remote}/{rel_dir}" if rel_dir else base_remote
+            parent_id = self.resolve_folder(r_dir, create=True)
+            existing_map = {}
+            for ch in self._list_children(parent_id):
+                if ch.get("mimeType") != FOLDER_MIME and ch["name"] not in existing_map:
+                    existing_map[ch["name"]] = ch
+
+            for fn in filenames:
+                f_rel = f"{rel_dir}/{fn}" if rel_dir else fn
+                if excludes and _matches_any(f_rel, excludes):
+                    continue
+                lpath = os.path.join(cur_root, fn)
+                if not os.path.isfile(lpath):
+                    continue
+                ex_item = existing_map.get(fn)
+                if update and ex_item is not None:
+                    rmt = _parse_rfc3339(ex_item.get("modifiedTime", ""))
+                    rsize = int(ex_item.get("size", -1))
+                    lmt = os.path.getmtime(lpath)
+                    lsize = os.path.getsize(lpath)
+                    if rmt >= lmt - 2.0 and rsize == lsize:
+                        continue
+                tasks.append((lpath, parent_id, fn, (ex_item["id"] if ex_item else None)))
+
+        if not tasks:
+            return 0
+        done = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = [
+                ex.submit(self._upload_file_to_parent, lpath, pid, fn, eid)
+                for lpath, pid, fn, eid in tasks
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    fut.result()
+                    done += 1
+                except Exception:
+                    pass
+        return done
+
+    def sync_upload_dir(self, local_dir: str, remote_dir: str, *, workers: int = 4) -> int:
+        if not os.path.exists(local_dir):
+            return 0
+        done = self.copy_upload_dir(local_dir, remote_dir, update=True, workers=workers)
+        parent_id = self.resolve_folder(remote_dir, create=False)
+        if parent_id:
+            local_names = {fn for fn in os.listdir(local_dir) if os.path.isfile(os.path.join(local_dir, fn))}
+            for ch in self._list_children(parent_id):
+                if ch.get("mimeType") != FOLDER_MIME and ch["name"] not in local_names:
+                    try:
+                        url = f"{DRIVE_API}/files/{ch['id']}?supportsAllDrives=true"
+                        self._request("DELETE", url)
+                    except Exception:
+                        pass
+        return done
+'''
+
+
+def upload_gdrive_oauth_to_vm(include_client: bool = False) -> None:
+    # Refresh [gdrive] OAuth token on host and upload to VM (zero rclone inside VM).
+    os.makedirs(os.path.dirname(GDRIVE_OAUTH_LOCAL), exist_ok=True)
+    creds = extract_gdrive_oauth_from_rclone_conf(RCLONE_CONF_PATH, refresh_via_rclone=True)
+    with open(GDRIVE_OAUTH_LOCAL, "w", encoding="utf-8") as f:
+        json.dump(creds, f)
+    try:
+        os.chmod(GDRIVE_OAUTH_LOCAL, 0o600)
+    except Exception:
+        pass
+    run_colab("upload", "-s", SESSION, GDRIVE_OAUTH_LOCAL, "/tmp/_gdrive_oauth.json")
+    if include_client:
+        with open(GDRIVE_CLIENT_LOCAL, "w", encoding="utf-8") as f:
+            f.write(build_gdrive_client_script())
+        run_colab("upload", "-s", SESSION, GDRIVE_CLIENT_LOCAL, "/tmp/_gdrive_client.py")
+
+
 def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for_ack: str = ""):
     stop_evt = threading.Event()
     handoff_triggered = {"done": False, "token": ""}
@@ -471,11 +1083,19 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
 
     def host_bg_loop():
         last_log_push = time.time()
+        last_oauth_push = time.time()
         while not stop_evt.wait(10):
             now = time.time()
             if now - last_log_push >= 300:
                 push_launch_log_now()
                 last_log_push = now
+            if now - last_oauth_push >= 2100:
+                try:
+                    upload_gdrive_oauth_to_vm(include_client=False)
+                    print("[OAUTH REFRESH] Pushed fresh Drive OAuth token to VM.", flush=True)
+                except Exception as e:
+                    print(f"[OAUTH REFRESH WARN] {e}", flush=True)
+                last_oauth_push = now
             if not handoff_triggered["done"] and (now - shift_start) >= max(30, handoff_sec - lead_sec):
                 tok = f"RLY_{int(time.time())}_H{hop + 1}"
                 handoff_triggered["done"] = True
@@ -734,6 +1354,11 @@ KERNEL_CONN_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.json"
 KERNEL_PID_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.pid"
 KERNEL_LOG_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.log"
 
+if "/tmp" not in sys.path:
+    sys.path.insert(0, "/tmp")
+from _gdrive_client import DriveClient
+
+DRIVE = DriveClient("/tmp/_gdrive_oauth.json")
 STOP_EVENT = threading.Event()
 PUSH_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
@@ -1026,39 +1651,43 @@ def write_and_push_status(state, reason=""):
     }}
     with open(STATUS_FILE, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
-    subprocess.run(
-        ["rclone", "copyto", STATUS_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/run_status.json"],
-        check=False,
-    )
+    try:
+        DRIVE.copyto_upload(STATUS_FILE, f"{{CFG['drive_folder']}}/logs/run_status.json")
+    except Exception as e:
+        log(f"[DRIVE STATUS WARN] {{e}}")
     if os.path.exists(LOG_FILE):
-        subprocess.run(
-            ["rclone", "copyto", LOG_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/vm_run.log"],
-            check=False,
-        )
-        subprocess.run(
-            ["rclone", "copyto", LOG_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/vm_run_{{CFG['boot_ts']}}_{{CFG['run_id']}}.log"],
-            check=False,
-        )
+        try:
+            DRIVE.copyto_upload(LOG_FILE, f"{{CFG['drive_folder']}}/logs/vm_run.log")
+            DRIVE.copyto_upload(LOG_FILE, f"{{CFG['drive_folder']}}/logs/history/vm_run_{{CFG['boot_ts']}}_{{CFG['run_id']}}.log")
+        except Exception as e:
+            log(f"[DRIVE LOG WARN] {{e}}")
 
 
 def push_heavy_outputs(root):
     if not os.path.exists(root):
         return
-    if CFG["sync_all"]:
-        subprocess.run([
-            "rclone", "copy", root, f"gdrive:{{CFG['drive_folder']}}",
-            "--update", "--exclude", "data/**", "--exclude", "*.tmp", "--exclude", "*.part",
-            "--transfers=4", "--checkers=8", "--buffer-size=8M"
-        ], check=False)
-    else:
-        for sub in CFG["push_subs"]:
-            src = os.path.join(root, sub)
-            if os.path.exists(src):
-                subprocess.run([
-                    "rclone", "copy", src, f"gdrive:{{CFG['drive_folder']}}/{{sub}}",
-                    "--update", "--exclude", "*.tmp", "--exclude", "*.part",
-                    "--transfers=4", "--checkers=8", "--buffer-size=8M"
-                ], check=False)
+    try:
+        if CFG["sync_all"]:
+            DRIVE.copy_upload_dir(
+                root,
+                CFG["drive_folder"],
+                excludes=["data/**", "*.tmp", "*.part"],
+                update=True,
+                workers=4,
+            )
+        else:
+            for sub in CFG["push_subs"]:
+                src = os.path.join(root, sub)
+                if os.path.exists(src):
+                    DRIVE.copy_upload_dir(
+                        src,
+                        f"{{CFG['drive_folder']}}/{{sub}}",
+                        excludes=["*.tmp", "*.part"],
+                        update=True,
+                        workers=4,
+                    )
+    except Exception as e:
+        log(f"[DRIVE PUSH WARN] {{e}}")
 
 
 def audit_and_extract_plots(nb):
@@ -1140,13 +1769,16 @@ def push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason="", push_
             log(f"[SNAPSHOT WARN] {{e}}")
         if push_outputs:
             push_heavy_outputs(root)
-        if os.path.exists(OUT_NB):
-            subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
-        if os.path.exists(AUDIT_FILE):
-            subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
-            subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json"], check=False)
-        if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
-            subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
+        try:
+            if os.path.exists(OUT_NB):
+                DRIVE.copyto_upload(OUT_NB, f"{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}")
+            if os.path.exists(AUDIT_FILE):
+                DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/cell_audit.json")
+                DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json")
+            if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
+                DRIVE.sync_upload_dir(PLOTS_DIR, f"{{CFG['drive_folder']}}/logs/plots")
+        except Exception as e:
+            log(f"[DRIVE SNAP WARN] {{e}}")
         write_and_push_status(state, reason)
 
 
@@ -1170,49 +1802,50 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.7.0 (stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.8.0 (pure-Python Drive v3 API, stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
     os.environ["TQDM_DISABLE"] = "1"
-    os.makedirs("/root/.config/rclone", exist_ok=True)
-    if os.path.exists("/content/.rclone.conf"):
-        shutil.copyfile("/content/.rclone.conf", "/root/.config/rclone/rclone.conf")
-        os.chmod("/root/.config/rclone/rclone.conf", 0o600)
-
-    if shutil.which("rclone") is None:
-        log("[SETUP] Installing rclone...")
-        rc = subprocess.run("curl -fsSL https://rclone.org/install.sh | bash > /tmp/rclone_install.log 2>&1", shell=True)
-        if rc.returncode != 0:
-            raise RuntimeError("rclone install failed; check /tmp/rclone_install.log")
-        log("[SETUP] rclone installed.")
-
     root = "/content/drive/MyDrive/" + CFG["drive_folder"]
     os.makedirs(root, exist_ok=True)
     os.environ["PYTHONPATH"] = root + (":" + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
 
-    write_and_push_status("RUNNING", "Syncing Drive files")
+    write_and_push_status("RUNNING", "Syncing Drive files via Drive API v3")
     log(f"[START] run_id={{CFG['run_id']}} folder={{CFG['drive_folder']}} nb={{CFG['notebook_name']}} cells={{CFG['cells_spec']}} reset_kernel={{CFG['reset_kernel']}}")
 
-    if CFG["sync_all"]:
-        subprocess.run([
-            "rclone", "copy", f"gdrive:{{CFG['drive_folder']}}", root,
-            "--update", "--exclude", "*_output.ipynb", "--exclude", "logs/**",
-            "--transfers=4", "--checkers=8", "--buffer-size=8M"
-        ], check=False)
-    else:
-        subprocess.run([
-            "rclone", "copy", f"gdrive:{{CFG['drive_folder']}}", root,
-            "--update", "--max-depth", "1", "--include", "*.py", "--include", "requirements.txt",
-            "--transfers=4", "--checkers=8"
-        ], check=False)
-        for sub in CFG["subfolders"]:
-            dst = os.path.join(root, sub)
-            os.makedirs(dst, exist_ok=True)
-            subprocess.run([
-                "rclone", "copy", f"gdrive:{{CFG['drive_folder']}}/{{sub}}", dst,
-                "--update", "--transfers=4", "--checkers=8", "--buffer-size=8M"
-            ], check=False)
+    try:
+        if CFG["sync_all"]:
+            n_dl = DRIVE.copy_download_dir(
+                CFG["drive_folder"],
+                root,
+                excludes=["*_output.ipynb", "logs/**"],
+                update=True,
+                workers=4,
+            )
+            log(f"[DRIVE SYNC] Downloaded {{n_dl}} updated file(s) from {{CFG['drive_folder']}}.")
+        else:
+            n_top = DRIVE.copy_download_dir(
+                CFG["drive_folder"],
+                root,
+                max_depth=1,
+                includes=["*.py", "requirements.txt"],
+                update=True,
+                workers=4,
+            )
+            n_sub = 0
+            for sub in CFG["subfolders"]:
+                dst = os.path.join(root, sub)
+                os.makedirs(dst, exist_ok=True)
+                n_sub += DRIVE.copy_download_dir(
+                    f"{{CFG['drive_folder']}}/{{sub}}",
+                    dst,
+                    update=True,
+                    workers=4,
+                )
+            log(f"[DRIVE SYNC] Downloaded {{n_top}} root + {{n_sub}} subfolder file(s).")
+    except Exception as e:
+        log(f"[DRIVE SYNC WARN] {{e}}")
 
     try:
         import nbformat
@@ -1360,14 +1993,17 @@ def main():
             with PUSH_LOCK:
                 if not synced_after_last_cell:
                     push_heavy_outputs(root)
-                if os.path.exists(OUT_NB):
-                    subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
-                if os.path.exists(AUDIT_FILE):
-                    subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
-                    subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json"], check=False)
-                    subprocess.run(["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
-                if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
-                    subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
+                try:
+                    if os.path.exists(OUT_NB):
+                        DRIVE.copyto_upload(OUT_NB, f"{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}")
+                    if os.path.exists(AUDIT_FILE):
+                        DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/cell_audit.json")
+                        DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json")
+                        DRIVE.copyto_upload(AUDIT_FILE, "_colab_runner/latest_audit.json")
+                    if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
+                        DRIVE.sync_upload_dir(PLOTS_DIR, f"{{CFG['drive_folder']}}/logs/plots")
+                except Exception as e:
+                    log(f"[DRIVE FINAL PUSH WARN] {{e}}")
                 log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays alive)")
                 write_and_push_status(final_state, final_reason)
         return final_state, final_reason
@@ -1379,8 +2015,7 @@ def main():
     try:
         if os.path.exists(next_cmd_local):
             os.remove(next_cmd_local)
-        r0 = subprocess.run(["rclone", "copyto", "gdrive:_colab_runner/next_cmd.json", next_cmd_local], check=False, capture_output=True)
-        if r0.returncode == 0 and os.path.exists(next_cmd_local):
+        if DRIVE.copyto_download("_colab_runner/next_cmd.json", next_cmd_local) and os.path.exists(next_cmd_local):
             last_cmd_id = str(json.load(open(next_cmd_local, "r", encoding="utf-8")).get("cmd_id", ""))
     except Exception:
         pass
@@ -1416,11 +2051,7 @@ def main():
             try:
                 if os.path.exists(next_cmd_local):
                     os.remove(next_cmd_local)
-                rc_cmd = subprocess.run(
-                    ["rclone", "copyto", "gdrive:_colab_runner/next_cmd.json", next_cmd_local],
-                    check=False, capture_output=True
-                )
-                if rc_cmd.returncode == 0 and os.path.exists(next_cmd_local):
+                if DRIVE.copyto_download("_colab_runner/next_cmd.json", next_cmd_local) and os.path.exists(next_cmd_local):
                     cmd_obj = json.load(open(next_cmd_local, "r", encoding="utf-8"))
                     cmd_id = str(cmd_obj.get("cmd_id", "")).strip()
                     cmd_type = str(cmd_obj.get("cmd", "")).strip().upper()
@@ -1442,16 +2073,21 @@ def main():
                             log(f"[NEXT_CMD] Received RUN cmd_id={{cmd_id}} folder={{n_folder}} nb={{n_nb}} cells={{n_cells}}")
                             root = "/content/drive/MyDrive/" + n_folder
                             os.makedirs(root, exist_ok=True)
-                            subprocess.run([
-                                "rclone", "copy", f"gdrive:{{n_folder}}", root,
-                                "--update", "--max-depth", "1", "--include", "*.py", "--include", "requirements.txt",
-                                "--transfers=4", "--checkers=8"
-                            ], check=False)
+                            DRIVE.copy_download_dir(
+                                n_folder,
+                                root,
+                                max_depth=1,
+                                includes=["*.py", "requirements.txt"],
+                                update=True,
+                                workers=4,
+                            )
                             nb_full = "/tmp/_next_full.ipynb"
                             nb_filt = "/tmp/_next_run.ipynb"
-                            subprocess.run(["rclone", "copyto", f"gdrive:{{n_folder}}/{{n_nb}}", nb_full], check=False)
+                            if os.path.exists(nb_full):
+                                os.remove(nb_full)
+                            DRIVE.copyto_download(f"{{n_folder}}/{{n_nb}}", nb_full)
                             if not os.path.exists(nb_full):
-                                final_state, final_reason = "FAILED", f"Missing notebook gdrive:{{n_folder}}/{{n_nb}}"
+                                final_state, final_reason = "FAILED", f"Missing notebook {{n_folder}}/{{n_nb}}"
                             else:
                                 _filter_nb_vm(nb_full, nb_filt, n_cells)
                                 _, n_rst = _parse_cells_spec_vm(n_cells, len([c for c in json.load(open(nb_full, "r", encoding="utf-8")).get("cells", []) if c.get("cell_type") == "code"]))
@@ -1529,11 +2165,18 @@ def run_relay_test():
 
 
 def graceful_save_and_kill_vm():
+    try:
+        upload_gdrive_oauth_to_vm(include_client=True)
+    except Exception as e:
+        print(f"[SAVE_AND_KILL OAUTH WARN] {e}", flush=True)
     sync_all = SYNC_SUBFOLDERS_RAW.upper() == "ALL"
     push_subs = [] if sync_all else [s.strip() for s in SYNC_SUBFOLDERS_RAW.split(",") if s.strip() and s.strip() != "data"]
     script_path = os.path.abspath("work/_graceful_stop.py")
     body = f"""
-import datetime, json, os, signal, subprocess, time
+import datetime, json, os, signal, subprocess, sys, time
+if '/tmp' not in sys.path:
+    sys.path.insert(0, '/tmp')
+from _gdrive_client import DriveClient
 
 pid_file = '/tmp/colab_job.pid'
 if os.path.exists(pid_file):
@@ -1551,30 +2194,22 @@ if os.path.exists(pid_file):
         print(f'[SAVE_AND_KILL] PID stop note: {{e}}', flush=True)
 
 subprocess.run('pkill -f "ipykernel_launcher" || true', shell=True)
-subprocess.run('pkill -f "rclone copy" || true', shell=True)
+drive = DriveClient('/tmp/_gdrive_oauth.json')
 folder = {DRIVE_FOLDER!r}
 if folder:
     root = '/content/drive/MyDrive/' + folder
     if os.path.exists(root):
         if {sync_all!r}:
-            subprocess.run([
-                'rclone', 'copy', root, 'gdrive:' + folder,
-                '--update', '--exclude', 'data/**', '--exclude', '*.tmp', '--exclude', '*.part',
-                '--transfers=4', '--checkers=8', '--buffer-size=8M'
-            ], check=False)
+            drive.copy_upload_dir(root, folder, excludes=['data/**', '*.tmp', '*.part'], update=True, workers=4)
         else:
             for sub in {repr(push_subs)}:
                 src = os.path.join(root, sub)
                 if os.path.exists(src):
-                    subprocess.run([
-                        'rclone', 'copy', src, f'gdrive:{{folder}}/{{sub}}',
-                        '--update', '--exclude', '*.tmp', '--exclude', '*.part',
-                        '--transfers=4', '--checkers=8', '--buffer-size=8M'
-                    ], check=False)
+                    drive.copy_upload_dir(src, f'{{folder}}/{{sub}}', excludes=['*.tmp', '*.part'], update=True, workers=4)
     status_path = '/tmp/run_status.json'
     with open(status_path, 'w') as f:
         json.dump({{'run_id': {RUN_ID!r}, 'state': 'SAVED_AND_KILLED', 'last_seen': datetime.datetime.now(datetime.timezone.utc).isoformat()}}, f)
-    subprocess.run(['rclone', 'copyto', status_path, f'gdrive:{{folder}}/logs/run_status.json'], check=False)
+    drive.copyto_upload(status_path, f'{{folder}}/logs/run_status.json')
 print('[SAVE_AND_KILL PUSH DONE]', flush=True)
 """
     with open(script_path, "w", encoding="utf-8") as f:
@@ -1598,6 +2233,10 @@ def main():
             if len(parts) >= 3:
                 tok = parts[2]
         print(f"[RELAY] Taking over session '{SESSION}' (hop={hop}, token={tok})...", flush=True)
+        try:
+            upload_gdrive_oauth_to_vm(include_client=False)
+        except Exception as e:
+            print(f"[RELAY OAUTH WARN] {e}", flush=True)
         attach_and_relay(hop=hop, handoff_sec=RELAY_HANDOFF_SEC, ack_token=tok, run_id_for_ack=RUN_ID)
         return
 
@@ -1676,7 +2315,7 @@ def main():
     with open(vm_exec_path, "w", encoding="utf-8") as f:
         f.write(build_vm_exec_script(selected_cells, is_fresh_vm=is_fresh_vm, reset_kernel=reset_kernel))
 
-    run_colab("upload", "-s", SESSION, RCLONE_CONF_PATH, "/content/.rclone.conf")
+    upload_gdrive_oauth_to_vm(include_client=True)
     run_colab("upload", "-s", SESSION, nb_run, "/tmp/_run.ipynb")
     run_colab("upload", "-s", SESSION, vm_exec_path, "/tmp/_vm_exec.py")
 
