@@ -1,4 +1,4 @@
-name: Universal Colab Runner (Attached Relay v3.5.1)
+name: Universal Colab Runner (Attached Relay v3.5.3)
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ on:
         default: ""
         type: string
       cells:
-        description: "Code cells to run, 'SURVIVAL_TEST:all', or 'RELAY_TEST:120'"
+        description: "Code cells to run, 'RESET:1', 'SURVIVAL_TEST:all', or 'RELAY_TEST:120'"
         required: false
         default: "all"
         type: string
@@ -173,6 +173,7 @@ jobs:
           echo "Sync ready."
 
       - name: Execute Colab task (silent public stdout; full log synced to Drive)
+        id: exec_task
         env:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/colab_adc.json
           GH_TOKEN: ${{ github.token }}
@@ -216,3 +217,117 @@ jobs:
             rclone copyto "work/launch.log" "gdrive:_colab_runner/logs/${TS}_${SAFE_RUN}_${ACTION}_${GH_RUN_ID}.log" > /dev/null 2>&1 || true
           fi
           echo "Logs uploaded privately to Drive."
+
+      - name: Send job completion email via secondary Apps Script relay
+        if: always()
+        env:
+          NOTIFY_RELAY_URL: ${{ secrets.NOTIFY_RELAY_URL }}
+          NOTIFY_RELAY_SECRET: ${{ secrets.NOTIFY_RELAY_SECRET }}
+          NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
+          ACTION: ${{ inputs.action }}
+          DRIVE_FOLDER: ${{ inputs.drive_folder }}
+          NOTEBOOK_NAME: ${{ inputs.notebook_name }}
+          CELLS_SPEC: ${{ inputs.cells }}
+          RUN_ID: ${{ inputs.run_id }}
+          TASK_OUTCOME: ${{ steps.exec_task.outcome }}
+          GH_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$NOTIFY_RELAY_URL" ] && [ -n "$NOTIFY_RELAY_SECRET" ] && [ -n "$NOTIFY_TO" ]; then
+            if [ "$ACTION" = "RUN" ] || [ "$ACTION" = "RELAY" ]; then
+              python3 - << 'EOF' > /dev/null 2>&1 || true
+          import datetime, json, os, subprocess, tempfile, urllib.request
+
+          action = os.environ.get("ACTION", "RUN")
+          folder = os.environ.get("DRIVE_FOLDER", "")
+          notebook = os.environ.get("NOTEBOOK_NAME", "")
+          cells = os.environ.get("CELLS_SPEC", "")
+          run_id = os.environ.get("RUN_ID", "")
+          outcome = os.environ.get("TASK_OUTCOME", "")
+          run_url = os.environ.get("GH_RUN_URL", "")
+          status = "DONE" if outcome == "success" else "FAILED"
+          reason = ""
+
+          if folder:
+              tmp = os.path.join(tempfile.gettempdir(), "notify_status.json")
+              res = subprocess.run(
+                  ["rclone", "copyto", f"gdrive:{folder}/logs/run_status.json", tmp],
+                  check=False,
+                  capture_output=True,
+              )
+              if res.returncode == 0 and os.path.exists(tmp):
+                  try:
+                      st = json.load(open(tmp, "r", encoding="utf-8"))
+                      if not run_id or st.get("run_id") == run_id:
+                          drive_state = str(st.get("state", "")).upper()
+                          reason = str(st.get("reason", ""))
+                          if drive_state == "RUNNING" and outcome == "success":
+                              # 5h baton relay handoff still running on next hop; do not notify yet
+                              raise SystemExit(0)
+                          if drive_state in ("DONE", "FAILED", "VM_LOST", "SAVED_AND_KILLED"):
+                              status = drive_state
+                  except SystemExit:
+                      raise
+                  except Exception:
+                      pass
+
+          now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          subject = f"[COLAB_JOB_EVENT] {folder or action} | cells={cells} | {status}"
+          body = "\n".join([
+              f"action: {action}",
+              f"status: {status}",
+              f"drive_folder: {folder}",
+              f"notebook_name: {notebook}",
+              f"cells: {cells}",
+              f"run_id: {run_id}",
+              f"run_url: {run_url}",
+              f"reason: {reason}",
+              f"updated_at: {now_iso}",
+          ])
+          payload = json.dumps({
+              "secret": os.environ["NOTIFY_RELAY_SECRET"],
+              "to": os.environ["NOTIFY_TO"],
+              "subject": subject,
+              "body": body,
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              os.environ["NOTIFY_RELAY_URL"],
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          urllib.request.urlopen(req, timeout=20).read()
+          EOF
+            fi
+          fi
+          echo "Notification step complete."
+
+      - name: Ping Apps Script webhook for instant completion pickup
+        if: always()
+        env:
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          ACTION: ${{ inputs.action }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          if [ -n "$APPS_SCRIPT_WEBHOOK_URL" ] && [ -n "$WEBHOOK_SECRET" ] && [ "$ACTION" != "HEARTBEAT" ]; then
+            python3 - << 'EOF' > /dev/null 2>&1 || true
+          import json, os, urllib.request
+          payload = json.dumps({
+              "secret": os.environ["WEBHOOK_SECRET"],
+              "action": os.environ.get("ACTION", ""),
+              "run_id": os.environ.get("RUN_ID", ""),
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              os.environ["APPS_SCRIPT_WEBHOOK_URL"],
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              # Short timeout: triggers Apps Script doPost() then lets GHA exit so run marks "completed"
+              urllib.request.urlopen(req, timeout=3).read()
+          except Exception:
+              pass
+          EOF
+          fi
+          echo "Webhook step complete."
