@@ -1,28 +1,18 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.4.3 — Sheet-Driven Timers + Attached Mode + Multi-Mode Survival Test).
+Universal Attached Colab Runner for GitHub Actions (v3.5.1 — Silent Logs + Non-Overwriting History + 5h Baton Relay).
 
-Key features:
-- Reads all timers live from `Colab_Job_Queue` -> `Config` tab via rclone + stdlib XML/zipfile
-  (zero workflow YAML or Apps Script input-limit changes; falls back cleanly to env/defaults):
-    - attached_timeout_sec   (default 21000 = 5h 50m)
-    - cell_timeout_sec       (default 7200  = 2h)
-    - snapshot_interval_sec  (default 300   = 5 min live notebook/audit/log sync)
-    - sync_interval_sec      (default 300   = 5 min heavy output sync)
-    - probe_timeout_sec      (default 30s   = liveness probe / heartbeat timeout)
-    - survival_intervals_min (default "0.5,1,2,3,4" for SURVIVAL_TEST)
-- Keeps `colab exec` attached for the duration of the run so Colab never sees an orphaned kernel.
-- Built-in `SURVIVAL_TEST` modes (triggered via CELLS_SPEC or ACTION=SURVIVAL_TEST):
-    - `SURVIVAL_TEST` / `SURVIVAL_TEST:idle`   -> disconnected pure idle grace-period test
-    - `SURVIVAL_TEST:busy`                     -> disconnected while detached GPU/CPU worker runs & logs 15s ticks to Drive
-    - `SURVIVAL_TEST:socket`                   -> attached WebSocket open across the same intervals
-    - `SURVIVAL_TEST:all`                      -> runs idle, busy, and socket back-to-back
-    - Optional custom intervals: `SURVIVAL_TEST:busy:0.5,1,2,3,4`
-  Pushes live results to `gdrive:_colab_runner/survival_test_results.json`.
-- Streams live progress to GitHub Actions logs AND tees every line to /tmp/vm_run.log.
-- Executes cells one-by-one in an isolated child kernel (nbclient), syncing *_output.ipynb,
-  logs/cell_audit.json, logs/plots/, logs/run_status.json, logs/vm_run.log, and outputs
-  immediately after EVERY cell finishes and every `snapshot_interval_sec` during long cells.
-- If `colab exec` disconnects or exits abnormally, marks logs/run_status.json as FAILED immediately.
+Fixes over v3.5:
+- Non-overwriting Drive log history:
+    - Host launch logs archive to `_colab_runner/logs/<UTC_TS>_<run_id>_<action>_<gh_run_id>.log`
+      (plus `latest_launch.log` pointer for quick inspection).
+    - VM logs & audits archive to `<project>/logs/history/vm_run_<run_id>.log` and
+      `<project>/logs/history/cell_audit_<run_id>.json` (plus `vm_run.log` & `cell_audit.json` pointers).
+- Zero-gap relay overlap fix:
+    - Action #1 dispatches Action #2 (`action=RELAY`) 90s BEFORE `handoff_sec` so Action #2 finishes
+      booting and opens its overlapping WebSocket BEFORE Action #1 disconnects.
+    - Action #2 writes `ACKED` ONLY AFTER its `colab exec` WebSocket actually starts executing on the VM.
+- Proper `cell_timeout_sec = 0` -> `timeout=None` (unlimited) in nbclient.
+- Reads all timers live from `Colab_Job_Queue` -> `Config` tab via rclone + stdlib XML/zipfile.
 """
 
 import datetime
@@ -32,11 +22,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
 CONFIG_PATH = os.path.abspath("work/colab_sessions.json")
+LAUNCH_LOG_PATH = os.path.abspath("work/launch.log")
 ACTION = os.environ.get("ACTION", "RUN").strip().upper()
 SESSION = os.environ.get("SESSION_NAME", "colab_t4").strip() or "colab_t4"
 DRIVE_FOLDER = os.environ.get("DRIVE_FOLDER", "").strip()
@@ -48,10 +41,17 @@ RCLONE_CONF_PATH = os.environ["RCLONE_CONF_PATH"]
 SYNC_SUBFOLDERS_RAW = os.environ.get("SYNC_SUBFOLDERS", "ALL").strip() or "ALL"
 RUN_ID = os.environ.get("RUN_ID", "").strip() or f"manual_{int(time.time())}"
 QUEUE_SHEET_NAME = os.environ.get("QUEUE_SHEET_NAME", "Colab_Job_Queue").strip() or "Colab_Job_Queue"
+BOOT_TS = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+GH_TOKEN = os.environ.get("GH_TOKEN", "").strip()
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "").strip()
+GITHUB_RUN_ID = os.environ.get("GITHUB_RUN_ID", "").strip() or "local"
+WORKFLOW_FILE = os.environ.get("WORKFLOW_FILE", "run_colab_drive.yml").strip() or "run_colab_drive.yml"
 
 # Defaults (overridden at startup by Colab_Job_Queue!Config if available)
-CELL_TIMEOUT = int(os.environ.get("CELL_TIMEOUT", "7200") or "7200")
+CELL_TIMEOUT = int(os.environ.get("CELL_TIMEOUT", "86400") or "86400")
 ATTACHED_TIMEOUT = int(os.environ.get("ATTACHED_TIMEOUT", "21000") or "21000")
+RELAY_HANDOFF_SEC = int(os.environ.get("RELAY_HANDOFF_SEC", "18000") or "18000")
 SYNC_INTERVAL_SEC = int(os.environ.get("SYNC_INTERVAL_SEC", "300") or "300")
 SNAPSHOT_INTERVAL_SEC = int(os.environ.get("SNAPSHOT_INTERVAL_SEC", "300") or "300")
 PROBE_TIMEOUT_SEC = int(os.environ.get("PROBE_TIMEOUT_SEC", "30") or "30")
@@ -72,12 +72,11 @@ def _parse_config_tab_from_xlsx(xlsx_path: str) -> dict[str, str]:
 
         wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
         rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-        rel_map = {}
-        for rel in rels_root:
-            rid = rel.attrib.get("Id")
-            target = rel.attrib.get("Target", "")
-            if rid:
-                rel_map[rid] = target
+        rel_map = {
+            rel.attrib["Id"]: rel.attrib.get("Target", "")
+            for rel in rels_root
+            if "Id" in rel.attrib
+        }
 
         config_target = None
         for sheet in wb_root.iter():
@@ -131,7 +130,8 @@ def _parse_config_tab_from_xlsx(xlsx_path: str) -> dict[str, str]:
 
 
 def load_sheet_config():
-    global CELL_TIMEOUT, ATTACHED_TIMEOUT, SYNC_INTERVAL_SEC, SNAPSHOT_INTERVAL_SEC, PROBE_TIMEOUT_SEC, SURVIVAL_INTERVALS_RAW
+    global CELL_TIMEOUT, ATTACHED_TIMEOUT, RELAY_HANDOFF_SEC
+    global SYNC_INTERVAL_SEC, SNAPSHOT_INTERVAL_SEC, PROBE_TIMEOUT_SEC, SURVIVAL_INTERVALS_RAW
     os.makedirs("work", exist_ok=True)
     xlsx_path = os.path.abspath("work/_queue_config.xlsx")
     res = subprocess.run(
@@ -154,13 +154,13 @@ def load_sheet_config():
         if not raw:
             return current
         try:
-            v = int(float(raw))
-            return max(min_val, v)
+            return max(min_val, int(float(raw)))
         except Exception:
             return current
 
     ATTACHED_TIMEOUT = _int_opt("attached_timeout_sec", ATTACHED_TIMEOUT, min_val=60)
-    CELL_TIMEOUT = _int_opt("cell_timeout_sec", CELL_TIMEOUT, min_val=30)
+    RELAY_HANDOFF_SEC = _int_opt("relay_handoff_sec", RELAY_HANDOFF_SEC, min_val=120)
+    CELL_TIMEOUT = _int_opt("cell_timeout_sec", CELL_TIMEOUT, min_val=0)
     SNAPSHOT_INTERVAL_SEC = _int_opt("snapshot_interval_sec", SNAPSHOT_INTERVAL_SEC, min_val=30)
     SYNC_INTERVAL_SEC = _int_opt("sync_interval_sec", SYNC_INTERVAL_SEC, min_val=0)
     PROBE_TIMEOUT_SEC = _int_opt("probe_timeout_sec", PROBE_TIMEOUT_SEC, min_val=10)
@@ -169,11 +169,15 @@ def load_sheet_config():
 
     print(
         f"[CONFIG] Loaded from {QUEUE_SHEET_NAME}!Config -> "
-        f"attached_timeout_sec={ATTACHED_TIMEOUT}, cell_timeout_sec={CELL_TIMEOUT}, "
-        f"snapshot_interval_sec={SNAPSHOT_INTERVAL_SEC}, sync_interval_sec={SYNC_INTERVAL_SEC}, "
-        f"probe_timeout_sec={PROBE_TIMEOUT_SEC}, survival_intervals_min='{SURVIVAL_INTERVALS_RAW}'",
+        f"attached_timeout_sec={ATTACHED_TIMEOUT}, relay_handoff_sec={RELAY_HANDOFF_SEC}, "
+        f"cell_timeout_sec={CELL_TIMEOUT}, snapshot_interval_sec={SNAPSHOT_INTERVAL_SEC}, "
+        f"sync_interval_sec={SYNC_INTERVAL_SEC}, probe_timeout_sec={PROBE_TIMEOUT_SEC}",
         flush=True,
     )
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
 def run_colab(*args, check=True, capture=False):
@@ -189,6 +193,20 @@ def run_colab(*args, check=True, capture=False):
     return res
 
 
+def push_launch_log_now():
+    if os.path.exists(LAUNCH_LOG_PATH):
+        subprocess.run(
+            ["rclone", "copyto", LAUNCH_LOG_PATH, "gdrive:_colab_runner/latest_launch.log"],
+            check=False,
+        )
+        # Non-overwriting archive keyed by boot UTC timestamp + run_id + action + gh_run_id
+        archive_name = f"{BOOT_TS}_{RUN_ID}_{ACTION}_{GITHUB_RUN_ID}.log"
+        subprocess.run(
+            ["rclone", "copyto", LAUNCH_LOG_PATH, f"gdrive:_colab_runner/logs/{archive_name}"],
+            check=False,
+        )
+
+
 def push_host_status(state: str, reason: str = ""):
     if not DRIVE_FOLDER:
         return
@@ -198,7 +216,7 @@ def push_host_status(state: str, reason: str = ""):
         "notebook": NOTEBOOK_NAME,
         "state": state,
         "reason": reason[:500],
-        "last_seen": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "last_seen": utc_now(),
     }
     tmp = os.path.join(tempfile.gettempdir(), f"status_{RUN_ID}.json")
     with open(tmp, "w", encoding="utf-8") as f:
@@ -209,11 +227,79 @@ def push_host_status(state: str, reason: str = ""):
     )
 
 
+def write_relay_state(payload: dict):
+    tmp = os.path.join(tempfile.gettempdir(), "relay_state.json")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    subprocess.run(
+        ["rclone", "copyto", tmp, "gdrive:_colab_runner/relay_state.json"],
+        check=False,
+    )
+
+
+def read_relay_state() -> dict:
+    tmp = os.path.join(tempfile.gettempdir(), "relay_state_read.json")
+    res = subprocess.run(
+        ["rclone", "copyto", "gdrive:_colab_runner/relay_state.json", tmp],
+        check=False,
+        capture_output=True,
+    )
+    if res.returncode != 0 or not os.path.exists(tmp):
+        return {}
+    try:
+        with open(tmp, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def dispatch_relay_action(hop: int, relay_token: str) -> bool:
+    if not GH_TOKEN or not GITHUB_REPOSITORY:
+        print("[RELAY WARN] Missing GH_TOKEN or GITHUB_REPOSITORY — cannot dispatch next hop.", flush=True)
+        return False
+    url = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/actions/workflows/{WORKFLOW_FILE}/dispatches"
+    body = {
+        "ref": "main",
+        "inputs": {
+            "action": "RELAY",
+            "session_name": SESSION,
+            "drive_folder": DRIVE_FOLDER,
+            "notebook_name": NOTEBOOK_NAME,
+            "cells": f"HOP:{hop}:{relay_token}",
+            "gpu": GPU_TYPE,
+            "high_mem": HIGH_MEM,
+            "timeout": str(CELL_TIMEOUT),
+            "sync_subfolders": SYNC_SUBFOLDERS_RAW,
+            "sync_interval_sec": str(SYNC_INTERVAL_SEC),
+            "run_id": RUN_ID,
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {GH_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            ok = resp.status == 204
+            print(f"[RELAY] Dispatched HOP {hop} (HTTP {resp.status})", flush=True)
+            return ok
+    except Exception as e:
+        print(f"[RELAY ERROR] Dispatch failed: {e}", flush=True)
+        return False
+
+
 def verify_colab_auth():
     res = run_colab("sessions", check=False, capture=True)
     combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
     if res.returncode != 0 and any(k in combined for k in ("invalid_grant", "refresherror", "401", "unauthorized", "credentials")):
-        raise RuntimeError("[AUTH ERROR] COLAB_ADC_JSON is invalid or expired. Refresh your Colab ADC secret in GitHub.")
+        raise RuntimeError("[AUTH ERROR] COLAB_ADC_JSON is invalid or expired.")
 
 
 def persist_sessions_now():
@@ -234,258 +320,164 @@ def probe_session_alive() -> bool:
     return res.returncode == 0 and "COLAB_ALIVE_OK" in (res.stdout or "")
 
 
-def _parse_survival_spec() -> tuple[list[str], list[float]]:
-    parts = [p.strip() for p in CELLS_SPEC.split(":") if p.strip()]
-    modes = ["idle"]
-    raw_intervals = SURVIVAL_INTERVALS_RAW
+def build_relay_watch_script(hop: int, handoff_sec: int, ack_token: str = "") -> str:
+    return f'''import json, os, time
 
-    if len(parts) >= 2:
-        second = parts[1].lower()
-        if second in ("idle", "busy", "socket", "all"):
-            modes = ["idle", "busy", "socket"] if second == "all" else [second]
-            if len(parts) >= 3:
-                raw_intervals = parts[2]
-        else:
-            raw_intervals = parts[1]
+PID_FILE = "/tmp/colab_job.pid"
+LOG_FILE = "/tmp/vm_run.log"
+RESULT_FILE = "/tmp/job_result.json"
+ACK_FILE = "/tmp/relay_ack.txt"
+HOP = {hop}
+HANDOFF_SEC = {handoff_sec}
+ACK_TOKEN = {ack_token!r}
 
-    intervals = [float(x.strip()) for x in raw_intervals.split(",") if x.strip()] or [0.5, 1.0, 2.0, 3.0, 4.0]
-    return modes, intervals
+if ACK_TOKEN:
+    with open(ACK_FILE, "w", encoding="utf-8") as af:
+        af.write(f"{{ACK_TOKEN}}:HOP={{HOP}}")
+    print(f"[RELAY_SOCKET_ACK] token={{ACK_TOKEN}} hop={{HOP}}", flush=True)
+
+start = time.time()
+offset = 0
+print(f"[WATCH] Attached hop={{HOP}} watching worker (handoff_sec={{HANDOFF_SEC}})", flush=True)
+
+def read_new_log():
+    global offset
+    if not os.path.exists(LOG_FILE):
+        return
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as lf:
+            lf.seek(offset)
+            chunk = lf.read()
+            if chunk:
+                offset = lf.tell()
+                print(chunk, end="", flush=True)
+    except Exception:
+        pass
+
+while True:
+    read_new_log()
+    if os.path.exists(RESULT_FILE):
+        try:
+            res = json.load(open(RESULT_FILE, "r", encoding="utf-8"))
+        except Exception:
+            res = {{"state": "FAILED", "reason": "Unreadable job_result.json"}}
+        read_new_log()
+        print(f"\\n[JOB_RESULT] {{json.dumps(res)}}", flush=True)
+        break
+    alive = False
+    if os.path.exists(PID_FILE):
+        try:
+            os.kill(int(open(PID_FILE).read().strip()), 0)
+            alive = True
+        except Exception:
+            alive = False
+    if not alive and (time.time() - start) > 10:
+        read_new_log()
+        print("\\n[JOB_RESULT] {{\"state\": \"FAILED\", \"reason\": \"Worker PID exited without writing job_result.json\"}}", flush=True)
+        break
+    if (time.time() - start) >= HANDOFF_SEC:
+        print(f"\\n[RELAY_HANDOFF_DUE] hop={{HOP}} elapsed={{int(time.time()-start)}}s", flush=True)
+        break
+    time.sleep(5)
+'''
 
 
-def _boot_fresh_test_session():
-    run_colab("stop", "-s", SESSION, check=False)
-    new_args = ["new", "-s", SESSION]
-    if GPU_TYPE.lower() != "none":
-        new_args += ["--gpu", GPU_TYPE]
-    if HIGH_MEM:
-        new_args.append("--high-mem")
-    run_colab(*new_args)
-    persist_sessions_now()
+def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for_ack: str = ""):
+    watch_py = os.path.abspath("work/_relay_watch.py")
+    with open(watch_py, "w", encoding="utf-8") as f:
+        f.write(build_relay_watch_script(hop, handoff_sec, ack_token=ack_token))
 
+    stop_evt = threading.Event()
+    handoff_triggered = {"done": False, "token": ""}
+    lead_sec = 90  # Dispatch next hop 90s early so it boots & overlaps BEFORE we drop
 
-def _run_single_survival_mode(mode: str, intervals: list[float], push_report_fn, report: dict) -> dict:
-    token = f"SURV_{mode.upper()}_{int(time.time())}"
-    mode_res = {
-        "mode": mode,
-        "marker_token": token,
-        "intervals_min": intervals,
-        "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "results": [],
-        "summary": "",
-    }
-    report["modes"][mode] = mode_res
-    push_report_fn()
-
-    print(f"\n========== [SURVIVAL TEST: {mode.upper()}] intervals={intervals} min ==========", flush=True)
-    _boot_fresh_test_session()
-
-    if mode == "socket":
-        sock_py = os.path.abspath("work/_surv_socket.py")
-        total_sec = int(sum(round(m * 60) for m in intervals))
-        with open(sock_py, "w", encoding="utf-8") as f:
-            f.write(
-                "import datetime, json, time\n"
-                f"intervals = {repr(intervals)}\n"
-                "results = []\n"
-                "for m in intervals:\n"
-                "    sec = int(round(m * 60))\n"
-                "    print(f'[SOCKET] Sleeping {m}m ({sec}s) with socket ATTACHED...', flush=True)\n"
-                "    time.sleep(sec)\n"
-                "    up = float(open('/proc/uptime').read().split()[0])\n"
-                "    now = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
-                "    print(f'SOCKET_OK:{m}:{up}:{now}', flush=True)\n"
-                "    results.append({'interval_min': m, 'sleep_sec': sec, 'alive': True, 'vm_uptime_sec': up, 'checked_at': now})\n"
-                "print('SOCKET_JSON:' + json.dumps(results), flush=True)\n"
-            )
-        push_host_status("RUNNING", f"SURVIVAL_TEST[socket] running attached ({total_sec}s total)")
-        res = run_colab("exec", "-s", SESSION, "--timeout", str(total_sec + 180), "-f", sock_py, check=False, capture=True)
-        out = res.stdout or ""
-        parsed = []
-        for line in out.splitlines():
-            if line.startswith("SOCKET_JSON:"):
-                try:
-                    parsed = json.loads(line.split("SOCKET_JSON:", 1)[1])
-                except Exception:
-                    pass
-        mode_res["results"] = parsed
-        mode_res["exit_code"] = res.returncode
-        mode_res["stderr"] = (res.stderr or "")[:300]
-        if res.returncode == 0 and len(parsed) == len(intervals):
-            mode_res["summary"] = f"Socket attached: survived ALL {intervals} min"
-        else:
-            mode_res["summary"] = f"Socket attached: dropped early (rc={res.returncode}, completed {len(parsed)}/{len(intervals)})"
-        mode_res["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        push_report_fn()
-        return mode_res
-
-    # Disconnected modes: "idle" (pure idle) or "busy" (detached background worker + 15s Drive ticks)
-    if mode == "busy":
-        run_colab("upload", "-s", SESSION, RCLONE_CONF_PATH, "/content/.rclone.conf")
-
-    init_py = os.path.abspath("work/_surv_init.py")
-    if mode == "idle":
-        with open(init_py, "w", encoding="utf-8") as f:
-            f.write(
-                f"open('/tmp/surv_marker.txt', 'w').write({token!r})\n"
-                "uptime = open('/proc/uptime').read().split()[0]\n"
-                f"print('INIT_OK:' + {token!r} + ':UPTIME=' + uptime)\n"
-            )
-    else:
-        bg_worker = (
-            "import datetime, os, subprocess, time\n"
-            "import torch\n"
-            "device = 'cuda' if torch.cuda.is_available() else 'cpu'\n"
-            "t0 = time.time()\n"
-            "tick = 0\n"
-            "while True:\n"
-            "    tick += 1\n"
-            "    x = torch.randn((512, 512), device=device)\n"
-            "    y = (x @ x).mean().item()\n"
-            "    elapsed = round(time.time() - t0, 1)\n"
-            "    now = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
-            "    line = f'{now} tick={tick} elapsed={elapsed}s device={device} val={y:.4f}\\n'\n"
-            "    with open('/tmp/bg_ticks.log', 'a') as lf:\n"
-            "        lf.write(line)\n"
-            "    if tick % 3 == 1:\n"
-            "        subprocess.run(['rclone', 'copyto', '/tmp/bg_ticks.log', 'gdrive:_colab_runner/survival_bg_ticks.txt'], check=False)\n"
-            "    time.sleep(5)\n"
-        )
-        with open(init_py, "w", encoding="utf-8") as f:
-            f.write(
-                "import os, shutil, subprocess\n"
-                f"open('/tmp/surv_marker.txt', 'w').write({token!r})\n"
-                "os.makedirs('/root/.config/rclone', exist_ok=True)\n"
-                "if os.path.exists('/content/.rclone.conf'):\n"
-                "    shutil.copyfile('/content/.rclone.conf', '/root/.config/rclone/rclone.conf')\n"
-                "    os.chmod('/root/.config/rclone/rclone.conf', 0o600)\n"
-                "if shutil.which('rclone') is None:\n"
-                "    subprocess.run('curl -fsSL https://rclone.org/install.sh | bash > /tmp/rclone_inst.log 2>&1', shell=True)\n"
-                f"open('/tmp/_bg_worker.py', 'w').write({bg_worker!r})\n"
-                "p = subprocess.Popen(['python3', '/tmp/_bg_worker.py'], stdout=open('/tmp/bg_out.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
-                "open('/tmp/bg_worker.pid', 'w').write(str(p.pid))\n"
-                "uptime = open('/proc/uptime').read().split()[0]\n"
-                f"print('INIT_BUSY_OK:' + {token!r} + ':PID=' + str(p.pid) + ':UPTIME=' + uptime)\n"
-            )
-
-    init_res = run_colab("exec", "-s", SESSION, "--timeout", "120", "-f", init_py, check=True, capture=True)
-    mode_res["init_output"] = (init_res.stdout or "").strip()
-    push_report_fn()
-
-    check_py = os.path.abspath("work/_surv_check.py")
-    with open(check_py, "w", encoding="utf-8") as f:
-        f.write(
-            "import os\n"
-            "tok = open('/tmp/surv_marker.txt').read().strip() if os.path.exists('/tmp/surv_marker.txt') else 'MISSING'\n"
-            "uptime = open('/proc/uptime').read().split()[0]\n"
-            "bg_alive = 'NA'\n"
-            "if os.path.exists('/tmp/bg_worker.pid'):\n"
-            "    try:\n"
-            "        os.kill(int(open('/tmp/bg_worker.pid').read().strip()), 0)\n"
-            "        bg_alive = 'YES'\n"
-            "    except OSError:\n"
-            "        bg_alive = 'NO'\n"
-            "last_tick = open('/tmp/bg_ticks.log').read().splitlines()[-1] if os.path.exists('/tmp/bg_ticks.log') else ''\n"
-            "print(f'SURV_CHECK:{tok}:UPTIME={uptime}:BG={bg_alive}:TICK={last_tick}')\n"
-        )
-
-    last_alive = None
-    first_dead = None
-    for minutes in intervals:
-        sleep_sec = int(round(minutes * 60))
-        msg = f"SURVIVAL_TEST[{mode}] sleeping {minutes}m ({sleep_sec}s) disconnected"
-        print(f"\n[SURVIVAL TEST:{mode}] {msg}...", flush=True)
-        push_host_status("RUNNING", msg)
-        time.sleep(sleep_sec)
-
+    def host_bg_loop():
         t0 = time.time()
-        res = run_colab("exec", "-s", SESSION, "--timeout", str(max(45, PROBE_TIMEOUT_SEC)), "-f", check_py, check=False, capture=True)
-        probe_sec = round(time.time() - t0, 2)
-        out = (res.stdout or "").strip()
-        err = (res.stderr or "").strip()
-        same_vm = f"SURV_CHECK:{token}:" in out
-        alive = (res.returncode == 0) and same_vm
-        vm_uptime = None
-        bg_status = "NA"
-        if ":UPTIME=" in out:
+        last_log_push = time.time()
+        while not stop_evt.wait(10):
+            now = time.time()
+            if now - last_log_push >= 300:
+                push_launch_log_now()
+                last_log_push = now
+            if not handoff_triggered["done"] and (now - t0) >= max(30, handoff_sec - lead_sec):
+                tok = f"RLY_{int(time.time())}_H{hop + 1}"
+                handoff_triggered["done"] = True
+                handoff_triggered["token"] = tok
+                write_relay_state({
+                    "run_id": RUN_ID,
+                    "hop": hop + 1,
+                    "relay_token": tok,
+                    "state": "DISPATCHING",
+                    "updated_at": utc_now(),
+                })
+                print(f"[RELAY] Reaching handoff ({int(now - t0)}s) — spawning overlapping HOP {hop + 1} early...", flush=True)
+                dispatch_relay_action(hop + 1, tok)
+                push_launch_log_now()
+
+    bg = threading.Thread(target=host_bg_loop, daemon=True)
+    bg.start()
+
+    exec_timeout = max(handoff_sec + 300, 600)
+    cmd = ["colab", "--config", CONFIG_PATH, "--auth=adc", "exec", "-s", SESSION, "--timeout", str(exec_timeout), "-f", watch_py]
+    print(f"\n>>> {' '.join(cmd)}", flush=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+
+    job_result = None
+    ack_posted = False
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        # Post ACKED to Drive ONLY after this hop's WebSocket actually executed on the VM
+        if ack_token and not ack_posted and f"[RELAY_SOCKET_ACK] token={ack_token}" in line:
+            ack_posted = True
+            write_relay_state({
+                "run_id": run_id_for_ack or RUN_ID,
+                "hop": hop,
+                "relay_token": ack_token,
+                "state": "ACKED",
+                "updated_at": utc_now(),
+            })
+            push_launch_log_now()
+        if "[JOB_RESULT] " in line:
             try:
-                vm_uptime = float(out.split(":UPTIME=", 1)[1].split(":")[0])
+                job_result = json.loads(line.split("[JOB_RESULT] ", 1)[1].strip())
             except Exception:
                 pass
-        if ":BG=" in out:
-            bg_status = out.split(":BG=", 1)[1].split(":")[0]
+    rc = proc.wait()
+    stop_evt.set()
+    bg.join(timeout=3)
+    persist_sessions_now()
 
-        entry = {
-            "interval_min": minutes,
-            "sleep_sec": sleep_sec,
-            "alive": alive,
-            "same_vm": same_vm,
-            "bg_worker_alive": bg_status,
-            "probe_sec": probe_sec,
-            "vm_uptime_sec": vm_uptime,
-            "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "stdout": out[:300],
-            "stderr": err[:300],
-        }
-        mode_res["results"].append(entry)
-        print(f"[SURVIVAL TEST:{mode}] {minutes}m -> {'ALIVE' if alive else 'DEAD'} (bg={bg_status}, probe={probe_sec}s, uptime={vm_uptime})", flush=True)
-        push_report_fn()
+    if job_result is not None:
+        state = str(job_result.get("state", "FAILED")).upper()
+        reason = str(job_result.get("reason", ""))
+        print(f"[FINAL] Worker completed: state={state} reason={reason}", flush=True)
+        push_launch_log_now()
+        if state != "DONE":
+            push_host_status("FAILED", reason or "Worker failed")
+            sys.exit(1)
+        return
 
-        if alive:
-            last_alive = minutes
-        else:
-            first_dead = minutes
-            print(f"[SURVIVAL TEST:{mode}] VM died during {minutes}m disconnect — stopping mode early.", flush=True)
-            break
+    if handoff_triggered["done"]:
+        tok = handoff_triggered["token"]
+        print(f"[RELAY] Waiting up to 90s for HOP {hop + 1} WebSocket ACK ({tok})...", flush=True)
+        for _ in range(18):
+            st = read_relay_state()
+            if st.get("relay_token") == tok and st.get("state") == "ACKED":
+                print(f"[RELAY] HOP {hop + 1} WebSocket ACK confirmed! Exiting HOP {hop} cleanly.", flush=True)
+                push_launch_log_now()
+                return
+            time.sleep(5)
+        print("[RELAY WARN] Timed out waiting for HOP ACK; worker may still be running.", flush=True)
+        push_launch_log_now()
+        return
 
-    if first_dead is None:
-        mode_res["summary"] = f"{mode}: survived ALL up to {last_alive}m"
-    else:
-        mode_res["summary"] = f"{mode}: last alive={last_alive}m | first dead={first_dead}m"
-    mode_res["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    push_report_fn()
-    return mode_res
-
-
-def run_survival_test():
-    modes, intervals = _parse_survival_spec()
-    os.makedirs("work", exist_ok=True)
-    report_path = os.path.abspath("work/survival_test_results.json")
-    report = {
-        "run_id": RUN_ID,
-        "session": SESSION,
-        "gpu": GPU_TYPE,
-        "high_mem": HIGH_MEM,
-        "modes_requested": modes,
-        "intervals_min": intervals,
-        "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "modes": {},
-        "summary": "",
-    }
-
-    def push_report():
-        with open(report_path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-        subprocess.run(
-            ["rclone", "copyto", report_path, "gdrive:_colab_runner/survival_test_results.json"],
-            check=False,
-        )
-
-    push_host_status("RUNNING", f"SURVIVAL_TEST modes={modes} intervals={intervals}")
-    try:
-        summaries = []
-        for mode in modes:
-            mres = _run_single_survival_mode(mode, intervals, push_report, report)
-            summaries.append(mres["summary"])
-            run_colab("stop", "-s", SESSION, check=False)
-            persist_sessions_now()
-        report["summary"] = " ; ".join(summaries)
-        report["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        print(f"\n[SURVIVAL TEST COMPLETE] {report['summary']}", flush=True)
-    finally:
-        run_colab("stop", "-s", SESSION, check=False)
-        persist_sessions_now()
-        push_report()
-        push_host_status("DONE", f"SURVIVAL_TEST: {report.get('summary', 'finished')}")
+    if rc != 0:
+        reason = f"Attached watch exited abnormally (rc={rc}) before job_result.json"
+        print(f"[ATTACHED FAIL] {reason}", flush=True)
+        push_host_status("FAILED", reason)
+        push_launch_log_now()
+        sys.exit(rc)
 
 
 def parse_cells_spec(spec: str, total_code_cells: int) -> list[int]:
@@ -541,15 +533,17 @@ def build_vm_exec_script(selected_cells: list[int], is_fresh_vm: bool) -> str:
     sync_all = SYNC_SUBFOLDERS_RAW.upper() == "ALL"
     subfolders = [] if sync_all else [s.strip() for s in SYNC_SUBFOLDERS_RAW.split(",") if s.strip()]
     push_subs = [s for s in subfolders if s != "data"]
+    nb_timeout = None if CELL_TIMEOUT == 0 else CELL_TIMEOUT
 
     cfg = {
         "run_id": RUN_ID,
+        "boot_ts": BOOT_TS,
         "drive_folder": DRIVE_FOLDER,
         "notebook_name": NOTEBOOK_NAME,
         "out_nb_rel": f"{stem}_output.ipynb",
         "cells_spec": CELLS_SPEC,
         "selected_cells": selected_cells,
-        "cell_timeout": CELL_TIMEOUT,
+        "cell_timeout": nb_timeout,
         "sync_all": sync_all,
         "subfolders": subfolders,
         "push_subs": push_subs,
@@ -572,6 +566,7 @@ import traceback
 
 CFG = {repr(cfg)}
 PID_FILE = "/tmp/colab_job.pid"
+RESULT_FILE = "/tmp/job_result.json"
 RUN_NB = "/tmp/_run.ipynb"
 OUT_NB = "/tmp/_output.ipynb"
 LOG_FILE = "/tmp/vm_run.log"
@@ -591,7 +586,6 @@ def utc_now():
 
 def log(msg):
     line = f"[{{utc_now()}}] {{msg}}"
-    print(line, flush=True)
     with LOG_LOCK:
         try:
             with open(LOG_FILE, "a", encoding="utf-8") as lf:
@@ -621,6 +615,10 @@ def write_and_push_status(state, reason=""):
     if os.path.exists(LOG_FILE):
         subprocess.run(
             ["rclone", "copyto", LOG_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/vm_run.log"],
+            check=False,
+        )
+        subprocess.run(
+            ["rclone", "copyto", LOG_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/vm_run_{{CFG['boot_ts']}}_{{CFG['run_id']}}.log"],
             check=False,
         )
 
@@ -728,6 +726,7 @@ def push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason="", push_
             subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
         if os.path.exists(AUDIT_FILE):
             subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
+            subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json"], check=False)
         if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
             subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
         write_and_push_status(state, reason)
@@ -741,7 +740,7 @@ def background_loop(root, nbformat_mod, nb):
         now = time.time()
         if now - last_lease >= snap_sec:
             push_heavy = CFG["sync_interval_sec"] > 0 and (now - last_heavy) >= CFG["sync_interval_sec"]
-            log(f"[PERIODIC SYNC {{snap_sec}}s] Pushing live *_output.ipynb, audit, logs, and status (heavy={{push_heavy}})...")
+            log(f"[PERIODIC SYNC {{snap_sec}}s] Pushing live snapshot (heavy={{push_heavy}})...")
             push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason=CURRENT_REASON, push_outputs=push_heavy)
             last_lease = now
             if push_heavy:
@@ -749,8 +748,10 @@ def background_loop(root, nbformat_mod, nb):
 
 
 def main():
+    if os.path.exists(RESULT_FILE):
+        os.remove(RESULT_FILE)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Attached runner v3.4.3 started\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Relay-capable VM worker v3.5.1 started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
@@ -774,7 +775,6 @@ def main():
     write_and_push_status("RUNNING", "Syncing Drive files")
     log(f"[START] run_id={{CFG['run_id']}} folder={{CFG['drive_folder']}} nb={{CFG['notebook_name']}} cells={{CFG['cells_spec']}}")
 
-    # Pull project files (--update never clobbers newer warm-VM checkpoints)
     if CFG["sync_all"]:
         subprocess.run([
             "rclone", "copy", f"gdrive:{{CFG['drive_folder']}}", root,
@@ -795,7 +795,6 @@ def main():
                 "--update", "--transfers=4", "--checkers=8", "--buffer-size=8M"
             ], check=False)
 
-    # Ensure nbformat & nbclient exist
     try:
         import nbformat
         from nbclient import NotebookClient
@@ -807,7 +806,6 @@ def main():
         from nbclient import NotebookClient
         from nbclient.exceptions import CellExecutionError, DeadKernelError
 
-    # Auto-install optional requirements.txt once per VM boot
     req_path = os.path.join(root, "requirements.txt")
     req_marker = f"/tmp/.req_installed_{{CFG['drive_folder'].replace('/', '_')}}"
     if os.path.exists(req_path) and not os.path.exists(req_marker):
@@ -875,22 +873,66 @@ def main():
                 subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
             if os.path.exists(AUDIT_FILE):
                 subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
+                subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json"], check=False)
                 subprocess.run(["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
             if os.path.exists(PLOTS_DIR):
                 subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
             write_and_push_status(final_state, final_reason)
+        with open(RESULT_FILE, "w", encoding="utf-8") as rf:
+            json.dump({{"state": final_state, "reason": final_reason}}, rf)
         if os.path.exists(PID_FILE):
             os.remove(PID_FILE)
         log(f"[FINISHED] state={{final_state}} reason={{final_reason}}")
-
-    if final_state != "DONE":
-        sys.exit(1)
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     main()
 '''
+
+
+def run_relay_test():
+    handoff_sec = 150
+    if ":" in CELLS_SPEC:
+        try:
+            handoff_sec = max(120, int(CELLS_SPEC.split(":", 1)[1].strip()))
+        except Exception:
+            pass
+    total_sec = handoff_sec + 90
+    print(f"[RELAY_TEST] Running {total_sec}s GPU test with early overlapping handoff (handoff={handoff_sec}s)...", flush=True)
+    run_colab("stop", "-s", SESSION, check=False)
+    run_colab("new", "-s", SESSION, "--gpu", GPU_TYPE)
+    persist_sessions_now()
+
+    launch_py = os.path.abspath("work/_launch_relay_test.py")
+    worker_code = (
+        "import json, os, time, torch\n"
+        f"total = {total_sec}\n"
+        "open('/tmp/vm_run.log', 'w').write('[RELAY_TEST] worker started\\n')\n"
+        "t0 = time.time()\n"
+        "tick = 0\n"
+        "while time.time() - t0 < total:\n"
+        "    tick += 1\n"
+        "    x = torch.randn((512, 512), device='cuda' if torch.cuda.is_available() else 'cpu')\n"
+        "    y = (x @ x).mean().item()\n"
+        "    with open('/tmp/vm_run.log', 'a') as lf:\n"
+        "        lf.write(f'[RELAY_TEST] tick={tick} elapsed={int(time.time()-t0)}s val={y:.4f}\\n')\n"
+        "    time.sleep(10)\n"
+        "json.dump({'state': 'DONE', 'reason': f'RELAY_TEST completed {tick} ticks'}, open('/tmp/job_result.json', 'w'))\n"
+        "os.path.exists('/tmp/colab_job.pid') and os.remove('/tmp/colab_job.pid')\n"
+    )
+    with open(launch_py, "w", encoding="utf-8") as f:
+        f.write(
+            "import os, subprocess\n"
+            "for p in ('/tmp/job_result.json', '/tmp/relay_ack.txt'):\n"
+            "    if os.path.exists(p): os.remove(p)\n"
+            f"open('/tmp/_relay_test_worker.py', 'w').write({worker_code!r})\n"
+            "p = subprocess.Popen(['python3', '/tmp/_relay_test_worker.py'], start_new_session=True)\n"
+            "open('/tmp/colab_job.pid', 'w').write(str(p.pid))\n"
+            "print(f'RELAY_TEST_PID={p.pid}', flush=True)\n"
+        )
+    run_colab("exec", "-s", SESSION, "--timeout", "60", "-f", launch_py, check=True)
+    attach_and_relay(hop=1, handoff_sec=handoff_sec)
 
 
 def graceful_save_and_kill_vm():
@@ -950,14 +992,22 @@ def main():
     load_sheet_config()
     verify_colab_auth()
 
-    if ACTION == "SURVIVAL_TEST" or CELLS_SPEC.upper().startswith("SURVIVAL_TEST"):
-        run_survival_test()
+    if ACTION == "RELAY":
+        hop = 2
+        tok = ""
+        if CELLS_SPEC.startswith("HOP:"):
+            parts = CELLS_SPEC.split(":")
+            if len(parts) >= 2:
+                hop = int(parts[1])
+            if len(parts) >= 3:
+                tok = parts[2]
+        print(f"[RELAY] Taking over session '{SESSION}' (hop={hop}, token={tok})...", flush=True)
+        attach_and_relay(hop=hop, handoff_sec=RELAY_HANDOFF_SEC, ack_token=tok, run_id_for_ack=RUN_ID)
         return
 
     if ACTION in ("KILL", "STOP"):
         run_colab("stop", "-s", SESSION, check=False)
         persist_sessions_now()
-        run_colab("sessions", check=False)
         print(f"[KILLED] Session '{SESSION}' terminated immediately.", flush=True)
         return
 
@@ -969,15 +1019,18 @@ def main():
             print(f"[SAVE_AND_KILL] Session '{SESSION}' already stopped or unreachable.", flush=True)
         run_colab("stop", "-s", SESSION, check=False)
         persist_sessions_now()
-        run_colab("sessions", check=False)
         print(f"[SAVED & KILLED] Session '{SESSION}' shut down cleanly.", flush=True)
         return
 
     if ACTION == "HEARTBEAT":
         if probe_session_alive():
-            print(f"[HEARTBEAT OK] Session '{SESSION}' is alive and idle timer reset.", flush=True)
+            print(f"[HEARTBEAT OK] Session '{SESSION}' is alive.", flush=True)
         else:
             print(f"[HEARTBEAT SKIP] Session '{SESSION}' is not running.", flush=True)
+        return
+
+    if CELLS_SPEC.upper().startswith("RELAY_TEST"):
+        run_relay_test()
         return
 
     if not DRIVE_FOLDER or not NOTEBOOK_NAME:
@@ -990,7 +1043,7 @@ def main():
 
     alive = probe_session_alive()
     if alive:
-        print(f"[REUSE] Live Colab session '{SESSION}' detected — reusing warm T4 VM!", flush=True)
+        print(f"[REUSE] Live Colab session '{SESSION}' detected — reusing warm VM!", flush=True)
         is_fresh_vm = False
     else:
         print(f"[BOOT] Provisioning fresh {GPU_TYPE} (high_mem={HIGH_MEM})...", flush=True)
@@ -1004,7 +1057,6 @@ def main():
         persist_sessions_now()
         is_fresh_vm = True
 
-    # GPU_BUSY lock check on warm VM before uploading/launching
     if not is_fresh_vm:
         busy_py = os.path.abspath("work/_check_busy.py")
         with open(busy_py, "w", encoding="utf-8") as f:
@@ -1013,17 +1065,16 @@ def main():
                 "p = '/tmp/colab_job.pid'\n"
                 "if os.path.exists(p):\n"
                 "    try:\n"
-                "        pid = int(open(p).read().strip())\n"
-                "        os.kill(pid, 0)\n"
-                "        print(f'GPU_BUSY_PID={pid}')\n"
+                "        os.kill(int(open(p).read().strip()), 0)\n"
+                "        print('GPU_BUSY')\n"
                 "        sys.exit(2)\n"
                 "    except OSError:\n"
                 "        pass\n"
                 "print('GPU_IDLE_OK')\n"
             )
         busy_res = run_colab("exec", "-s", SESSION, "--timeout", str(PROBE_TIMEOUT_SEC), "-f", busy_py, check=False, capture=True)
-        if "GPU_BUSY_PID=" in (busy_res.stdout or ""):
-            raise RuntimeError(f"[GPU_BUSY] Another job is still running on '{SESSION}'. Wait or trigger KILL.")
+        if "GPU_BUSY" in (busy_res.stdout or ""):
+            raise RuntimeError(f"[GPU_BUSY] Another job is still running on '{SESSION}'.")
 
     vm_exec_path = os.path.abspath("work/_vm_exec.py")
     with open(vm_exec_path, "w", encoding="utf-8") as f:
@@ -1034,23 +1085,19 @@ def main():
     run_colab("upload", "-s", SESSION, nb_run, "/tmp/_run.ipynb")
     run_colab("upload", "-s", SESSION, vm_exec_path, "/tmp/_vm_exec.py")
 
-    print(
-        f"[ATTACHED RUN] run_id={RUN_ID} streaming live via colab exec "
-        f"(timeout={ATTACHED_TIMEOUT}s, snapshot={SNAPSHOT_INTERVAL_SEC}s, heavy_sync={SYNC_INTERVAL_SEC}s)...",
-        flush=True,
-    )
-    exec_res = run_colab(
-        "exec", "-s", SESSION, "--timeout", str(ATTACHED_TIMEOUT), "-f", vm_exec_path, check=False
-    )
-    persist_sessions_now()
-
-    if exec_res.returncode != 0:
-        reason = f"Attached colab exec exited with code {exec_res.returncode} (cell error, OOM, or VM disconnect)"
-        print(f"[ATTACHED FAIL] {reason}", flush=True)
-        push_host_status("FAILED", reason)
-        sys.exit(exec_res.returncode)
-
-    print(f"[ATTACHED DONE] run_id={RUN_ID} finished cleanly on '{SESSION}'.", flush=True)
+    launcher_py = os.path.abspath("work/_start_worker.py")
+    with open(launcher_py, "w", encoding="utf-8") as f:
+        f.write(
+            "import os, subprocess, sys\n"
+            "for p in ('/tmp/job_result.json', '/tmp/relay_ack.txt'):\n"
+            "    if os.path.exists(p): os.remove(p)\n"
+            "p = subprocess.Popen([sys.executable, '-u', '/tmp/_vm_exec.py'], "
+            "stdout=open('/tmp/vm_exec_boot.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
+            "open('/tmp/colab_job.pid', 'w').write(str(p.pid))\n"
+            "print(f'[WORKER_STARTED] pid={p.pid}', flush=True)\n"
+        )
+    run_colab("exec", "-s", SESSION, "--timeout", "60", "-f", launcher_py, check=True)
+    attach_and_relay(hop=1, handoff_sec=RELAY_HANDOFF_SEC)
 
 
 if __name__ == "__main__":
