@@ -1,5 +1,5 @@
 """
-Universal Detached Colab Launcher for GitHub Actions (Final Locked v3.2).
+Universal Detached Colab Launcher for GitHub Actions (v3.3 — Live Per-Cell & 5-Min Sync).
 
 GitHub Actions runs this script for ~1-2 minutes to:
 - RUN:           Verify auth, reuse/boot colab_t4 (persisting colab_sessions.json immediately),
@@ -12,12 +12,12 @@ GitHub Actions runs this script for ~1-2 minutes to:
 
 Inside the Colab T4 VM, _vm_exec.py:
 - Pulls Drive files (--update + top-level *.py) and auto-installs requirements.txt on fresh VM boot.
-- Executes cells in an isolated local child kernel (nbclient) for clean VRAM & sys.modules,
-  while pinging the main Colab kernel every 20 min (prevents idle kill, keeps main kernel idle).
+- Executes cells one-by-one in an isolated local child kernel (nbclient) for clean VRAM & sys.modules,
+  pushing *_output.ipynb, logs/cell_audit.json, logs/run_status.json, logs/vm_run.log, and new
+  results/figures/checkpoints to Drive immediately after EVERY cell finishes.
+- Also pushes a live snapshot (run_status.json, vm_run.log, *_output.ipynb, cell_audit.json) and
+  pings the main Colab kernel every 5 minutes during long-running cells.
 - Survives child-kernel OOM (SIGKILL), catches DeadKernelError, and writes FAILED immediately.
-- Pushes tiny logs/run_status.json + logs/vm_run.log every 15 min (liveness lease).
-- Pushes heavy checkpoints hourly (sync_interval_sec=3600) or task-finish-only (0), excluding *.tmp/*.part.
-- On completion, pushes *_output.ipynb, logs/cell_audit.json, rclone sync logs/plots, and final run_status.json.
 """
 
 import json
@@ -37,7 +37,7 @@ HIGH_MEM = os.environ.get("HIGH_MEM", "false").strip().lower() == "true"
 CELL_TIMEOUT = int(os.environ.get("CELL_TIMEOUT", "7200") or "7200")
 RCLONE_CONF_PATH = os.environ["RCLONE_CONF_PATH"]
 SYNC_SUBFOLDERS_RAW = os.environ.get("SYNC_SUBFOLDERS", "ALL").strip() or "ALL"
-SYNC_INTERVAL_SEC = int(os.environ.get("SYNC_INTERVAL_SEC", "3600") or "3600")
+SYNC_INTERVAL_SEC = int(os.environ.get("SYNC_INTERVAL_SEC", "300") or "300")
 RUN_ID = os.environ.get("RUN_ID", "").strip() or f"manual_{int(time.time())}"
 
 
@@ -164,12 +164,15 @@ import traceback
 CFG = {repr(cfg)}
 PID_FILE = "/tmp/colab_job.pid"
 RUN_NB = "/tmp/_run.ipynb"
+OUT_NB = "/tmp/_output.ipynb"
 LOG_FILE = "/tmp/vm_run.log"
 PLOTS_DIR = "/tmp/extracted_plots"
 AUDIT_FILE = "/tmp/cell_audit.json"
 STATUS_FILE = "/tmp/run_status.json"
 
 STOP_EVENT = threading.Event()
+PUSH_LOCK = threading.Lock()
+CURRENT_REASON = "Initializing"
 
 
 def utc_now():
@@ -177,12 +180,15 @@ def utc_now():
 
 
 def write_and_push_status(state, reason=""):
+    global CURRENT_REASON
+    if reason:
+        CURRENT_REASON = reason
     payload = {{
         "run_id": CFG["run_id"],
         "drive_folder": CFG["drive_folder"],
         "notebook": CFG["notebook_name"],
         "state": state,
-        "reason": reason,
+        "reason": reason or CURRENT_REASON,
         "last_seen": utc_now(),
     }}
     with open(STATUS_FILE, "w", encoding="utf-8") as f:
@@ -233,24 +239,6 @@ def ping_main_colab_kernel():
             kc.stop_channels()
     except Exception:
         pass
-
-
-def background_loop(root):
-    last_lease = time.time()
-    last_ping = time.time()
-    last_heavy = time.time()
-    while not STOP_EVENT.wait(30):
-        now = time.time()
-        if now - last_lease >= 900:  # 15-min lightweight liveness lease
-            write_and_push_status("RUNNING")
-            last_lease = now
-        if now - last_ping >= 1200:  # 20-min main-kernel keep-alive ping
-            ping_main_colab_kernel()
-            last_ping = now
-        if CFG["sync_interval_sec"] > 0 and (now - last_heavy) >= CFG["sync_interval_sec"]:
-            print("[SYNC] Periodic heavy checkpoint push...", flush=True)
-            push_heavy_outputs(root)
-            last_heavy = now
 
 
 def audit_and_extract_plots(nb):
@@ -323,6 +311,42 @@ def audit_and_extract_plots(nb):
     return report
 
 
+def push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason="", push_outputs=False):
+    with PUSH_LOCK:
+        try:
+            nbformat_mod.write(nb, OUT_NB)
+            audit_and_extract_plots(nb)
+        except Exception as e:
+            print(f"[SNAPSHOT WARN] {{e}}", flush=True)
+        if push_outputs:
+            push_heavy_outputs(root)
+        if os.path.exists(OUT_NB):
+            subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
+        if os.path.exists(AUDIT_FILE):
+            subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
+        if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
+            subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
+        write_and_push_status(state, reason)
+
+
+def background_loop(root, nbformat_mod, nb):
+    last_lease = time.time()
+    last_ping = time.time()
+    last_heavy = time.time()
+    while not STOP_EVENT.wait(20):
+        now = time.time()
+        if now - last_ping >= 300:  # 5-min main-kernel keep-alive ping
+            ping_main_colab_kernel()
+            last_ping = now
+        if now - last_lease >= 300:  # 5-min live notebook + audit + status push
+            push_heavy = CFG["sync_interval_sec"] > 0 and (now - last_heavy) >= CFG["sync_interval_sec"]
+            print(f"[5-MIN SYNC] Pushing live *_output.ipynb, logs, and status (heavy={{push_heavy}})...", flush=True)
+            push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason=CURRENT_REASON, push_outputs=push_heavy)
+            last_lease = now
+            if push_heavy:
+                last_heavy = now
+
+
 def main():
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
@@ -383,12 +407,13 @@ def main():
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_path], check=False)
         open(req_marker, "w").close()
 
-    bg = threading.Thread(target=background_loop, args=(root,), daemon=True)
+    nb = nbformat.read(RUN_NB, as_version=4)
+    bg = threading.Thread(target=background_loop, args=(root, nbformat, nb), daemon=True)
     bg.start()
 
-    nb = nbformat.read(RUN_NB, as_version=4)
     final_state = "DONE"
     final_reason = ""
+    total_cells = len(nb.cells)
     try:
         client = NotebookClient(
             nb,
@@ -396,7 +421,18 @@ def main():
             kernel_name="python3",
             resources={{"metadata": {{"path": root}}}},
         )
-        client.execute()
+        with client.setup_kernel():
+            for cell_pos, cell in enumerate(nb.cells):
+                orig_idx = cell.get("metadata", {{}}).get("orig_code_cell_index", cell_pos + 1)
+                step_msg = f"Running cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}})"
+                print(f"[CELL START] {{step_msg}}", flush=True)
+                with PUSH_LOCK:
+                    write_and_push_status("RUNNING", step_msg)
+                client.execute_cell(cell, cell_pos)
+                if cell.cell_type == "code":
+                    done_msg = f"Completed cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}})"
+                    print(f"[CELL DONE] {{done_msg}} — syncing outputs & *_output.ipynb to Drive...", flush=True)
+                    push_live_snapshot(nbformat, nb, root, state="RUNNING", reason=done_msg, push_outputs=True)
     except DeadKernelError as e:
         final_state = "FAILED"
         final_reason = f"Child kernel died (likely RAM/CUDA OOM): {{e}}"
@@ -412,10 +448,10 @@ def main():
     finally:
         STOP_EVENT.set()
         bg.join(timeout=5)
-        out_nb_path = "/tmp/_output.ipynb"
         try:
-            nbformat.write(nb, out_nb_path)
-            report = audit_and_extract_plots(nb)
+            with PUSH_LOCK:
+                nbformat.write(nb, OUT_NB)
+                report = audit_and_extract_plots(nb)
             if report["failed_cells"] or report["unexecuted_cells"]:
                 final_state = "FAILED"
                 if not final_reason:
@@ -425,16 +461,16 @@ def main():
             final_reason = final_reason or f"Audit failed: {{e}}"
 
         print("[FINAL PUSH] Pushing heavy outputs, *_output.ipynb, audit, and plots...", flush=True)
-        push_heavy_outputs(root)
-        if os.path.exists(out_nb_path):
-            subprocess.run(["rclone", "copyto", out_nb_path, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
-        if os.path.exists(AUDIT_FILE):
-            subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
-            subprocess.run(["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
-        if os.path.exists(PLOTS_DIR):
-            subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
-
-        write_and_push_status(final_state, final_reason)
+        with PUSH_LOCK:
+            push_heavy_outputs(root)
+            if os.path.exists(OUT_NB):
+                subprocess.run(["rclone", "copyto", OUT_NB, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
+            if os.path.exists(AUDIT_FILE):
+                subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
+                subprocess.run(["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
+            if os.path.exists(PLOTS_DIR):
+                subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
+            write_and_push_status(final_state, final_reason)
         if os.path.exists(PID_FILE):
             os.remove(PID_FILE)
         print(f"[FINISHED] state={{final_state}} reason={{final_reason}}", flush=True)
