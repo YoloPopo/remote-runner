@@ -1,0 +1,130 @@
+name: Run Colab Notebook (Drive-Backed, Zero Manual Mount)
+
+on:
+  workflow_dispatch:
+    inputs:
+      drive_folder:
+        description: "Google Drive folder under MyDrive (e.g., LCD_Benchmark)"
+        required: true
+        default: "LCD_Benchmark"
+        type: string
+      notebook_name:
+        description: "Notebook filename inside drive_folder"
+        required: true
+        default: "Logic_Calibrated_Decoding_fixed.ipynb"
+        type: string
+      gpu:
+        description: "Colab accelerator (T4, L4, A100, H100, or none for CPU)"
+        required: true
+        default: "T4"
+        type: choice
+        options:
+          - T4
+          - L4
+          - A100
+          - H100
+          - none
+      high_mem:
+        description: "Request high-RAM machine shape (Pro/Pro+)"
+        required: false
+        default: false
+        type: boolean
+      timeout:
+        description: "Per-cell silence timeout in seconds"
+        required: false
+        default: "1800"
+        type: string
+      sync_subfolders:
+        description: "Comma-separated subfolders to pull before & push after"
+        required: false
+        default: "data,checkpoints,results,figures,logs"
+        type: string
+
+jobs:
+  run-colab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install google-colab-cli and rclone
+        run: |
+          pip install --quiet google-colab-cli
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Write credentials from GitHub Secrets
+        env:
+          COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          umask 077
+          printf '%s' "$COLAB_ADC_JSON" > "$RUNNER_TEMP/colab_adc.json"
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+          test -s "$RUNNER_TEMP/colab_adc.json"
+          test -s "$HOME/.config/rclone/rclone.conf"
+
+      - name: Pull notebook from Google Drive
+        env:
+          DRIVE_FOLDER: ${{ inputs.drive_folder }}
+          NOTEBOOK_NAME: ${{ inputs.notebook_name }}
+        run: |
+          mkdir -p work
+          rclone copyto "gdrive:${DRIVE_FOLDER}/${NOTEBOOK_NAME}" "work/${NOTEBOOK_NAME}" --progress
+
+      - name: Provision Colab runtime, sync Drive workspace, execute notebook, sync back
+        id: colab_run
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/colab_adc.json
+          RCLONE_CONF_PATH: ${{ env.HOME }}/.config/rclone/rclone.conf
+          DRIVE_FOLDER: ${{ inputs.drive_folder }}
+          NOTEBOOK_NAME: ${{ inputs.notebook_name }}
+          GPU_TYPE: ${{ inputs.gpu }}
+          HIGH_MEM: ${{ inputs.high_mem }}
+          CELL_TIMEOUT: ${{ inputs.timeout }}
+          SYNC_SUBFOLDERS: ${{ inputs.sync_subfolders }}
+        run: |
+          python3 -u scripts/drive_colab_runner.py 2>&1 | tee work/run.log
+
+      - name: Upload executed notebook back to Google Drive (even on failure)
+        if: always()
+        env:
+          DRIVE_FOLDER: ${{ inputs.drive_folder }}
+          NOTEBOOK_NAME: ${{ inputs.notebook_name }}
+        run: |
+          OUT_NB="work/${NOTEBOOK_NAME%.ipynb}_output.ipynb"
+          if [ -f "$OUT_NB" ]; then
+            rclone copyto "$OUT_NB" "gdrive:${DRIVE_FOLDER}/${NOTEBOOK_NAME%.ipynb}_output.ipynb"
+          fi
+          if [ -f "work/cell_audit.json" ]; then
+            rclone copyto "work/cell_audit.json" "gdrive:${DRIVE_FOLDER}/logs/cell_audit.json"
+          fi
+          if [ -f "work/run.log" ]; then
+            rclone copyto "work/run.log" "gdrive:${DRIVE_FOLDER}/logs/gha_run.log"
+          fi
+
+      - name: Always stop Colab runtime to prevent compute unit leaks
+        if: always()
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/colab_adc.json
+        run: |
+          colab --config work/colab_sessions.json --auth=adc stop -s gha_run || true
+          colab --config work/colab_sessions.json --auth=adc sessions || true
+
+      - name: Upload audit, logs, and output notebook as GitHub Actions artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: colab-run-output
+          path: |
+            work/cell_audit.json
+            work/run.log
+            work/*_output.ipynb
+          retention-days: 14
