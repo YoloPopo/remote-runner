@@ -9,6 +9,15 @@ GitHub Actions runs this script for ~1-2 minutes to:
                  write SAVED_AND_KILLED status, and stop colab_t4.
 - KILL / STOP:   Terminate colab_t4 immediately.
 - HEARTBEAT:     Ping live colab_t4 without booting a new VM.
+
+Inside the Colab T4 VM, _vm_exec.py:
+- Pulls Drive files (--update + top-level *.py) and auto-installs requirements.txt on fresh VM boot.
+- Executes cells in an isolated local child kernel (nbclient) for clean VRAM & sys.modules,
+  while pinging the main Colab kernel every 20 min (prevents idle kill, keeps main kernel idle).
+- Survives child-kernel OOM (SIGKILL), catches DeadKernelError, and writes FAILED immediately.
+- Pushes tiny logs/run_status.json + logs/vm_run.log every 15 min (liveness lease).
+- Pushes heavy checkpoints hourly (sync_interval_sec=3600) or task-finish-only (0), excluding *.tmp/*.part.
+- On completion, pushes *_output.ipynb, logs/cell_audit.json, rclone sync logs/plots, and final run_status.json.
 """
 
 import json
@@ -35,7 +44,7 @@ RUN_ID = os.environ.get("RUN_ID", "").strip() or f"manual_{int(time.time())}"
 def run_colab(*args, check=True, capture=False):
     cmd = ["colab", "--config", CONFIG_PATH, "--auth=adc", *args]
     print(f"\n>>> {' '.join(cmd)}", flush=True)
-    res = subprocess.run(cmd, check=False, capture_output=capture, text=capture)
+    res = [invalid URL](cmd, check=False, capture_output=capture, text=capture)
     if capture and res.stdout:
         print(res.stdout.strip(), flush=True)
     if capture and res.stderr:
@@ -54,7 +63,7 @@ def verify_colab_auth():
 
 def persist_sessions_now():
     if os.path.exists(CONFIG_PATH):
-        subprocess.run(
+        [invalid URL](
             ["rclone", "copyto", CONFIG_PATH, "gdrive:_colab_runner/colab_sessions.json"],
             check=False,
         )
@@ -152,7 +161,7 @@ import threading
 import time
 import traceback
 
-CFG = {json.dumps(cfg)}
+CFG = {repr(cfg)}
 PID_FILE = "/tmp/colab_job.pid"
 RUN_NB = "/tmp/_run.ipynb"
 LOG_FILE = "/tmp/vm_run.log"
@@ -164,7 +173,7 @@ STOP_EVENT = threading.Event()
 
 
 def utc_now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return [invalid URL](datetime.timezone.utc).isoformat()
 
 
 def write_and_push_status(state, reason=""):
@@ -178,12 +187,12 @@ def write_and_push_status(state, reason=""):
     }}
     with open(STATUS_FILE, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
-    subprocess.run(
+    [invalid URL](
         ["rclone", "copyto", STATUS_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/run_status.json"],
         check=False,
     )
     if os.path.exists(LOG_FILE):
-        subprocess.run(
+        [invalid URL](
             ["rclone", "copyto", LOG_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/vm_run.log"],
             check=False,
         )
@@ -193,7 +202,7 @@ def push_heavy_outputs(root):
     if not os.path.exists(root):
         return
     if CFG["sync_all"]:
-        subprocess.run([
+        [invalid URL]([
             "rclone", "copy", root, f"gdrive:{{CFG['drive_folder']}}",
             "--update", "--exclude", "data/**", "--exclude", "*.tmp", "--exclude", "*.part",
             "--transfers=4", "--checkers=8", "--buffer-size=8M"
@@ -202,7 +211,7 @@ def push_heavy_outputs(root):
         for sub in CFG["push_subs"]:
             src = os.path.join(root, sub)
             if os.path.exists(src):
-                subprocess.run([
+                [invalid URL]([
                     "rclone", "copy", src, f"gdrive:{{CFG['drive_folder']}}/{{sub}}",
                     "--update", "--exclude", "*.tmp", "--exclude", "*.part",
                     "--transfers=4", "--checkers=8", "--buffer-size=8M"
@@ -232,10 +241,10 @@ def background_loop(root):
     last_heavy = time.time()
     while not STOP_EVENT.wait(30):
         now = time.time()
-        if now - last_lease >= 900:
+        if now - last_lease >= 900:  # 15-min lightweight liveness lease
             write_and_push_status("RUNNING")
             last_lease = now
-        if now - last_ping >= 1200:
+        if now - last_ping >= 1200:  # 20-min main-kernel keep-alive ping
             ping_main_colab_kernel()
             last_ping = now
         if CFG["sync_interval_sec"] > 0 and (now - last_heavy) >= CFG["sync_interval_sec"]:
@@ -276,7 +285,7 @@ def audit_and_extract_plots(nb):
                 stdout_chunks.append("".join(txt) if isinstance(txt, list) else str(txt))
             elif otype in ("display_data", "execute_result"):
                 data = o.get("data", {{}})
-                if "image/png" in data:
+                if "image/png" in [invalid URL]
                     plot_num += 1
                     b64 = data["image/png"]
                     if isinstance(b64, list):
@@ -286,7 +295,7 @@ def audit_and_extract_plots(nb):
                         pf.write(base64.b64decode(b64))
                     cell_plots.append(fname)
                     report["extracted_plots"].append(fname)
-                elif "text/plain" in data:
+                elif "text/plain" in [invalid URL]
                     txt = data["text/plain"]
                     stdout_chunks.append(("".join(txt) if isinstance(txt, list) else str(txt)) + "\\n")
         entry = {{
@@ -325,7 +334,7 @@ def main():
         os.chmod("/root/.config/rclone/rclone.conf", 0o600)
 
     if shutil.which("rclone") is None:
-        subprocess.run("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
+        [invalid URL]("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
 
     root = "/content/drive/MyDrive/" + CFG["drive_folder"]
     os.makedirs(root, exist_ok=True)
@@ -334,14 +343,15 @@ def main():
     write_and_push_status("RUNNING", "Syncing Drive files")
     print(f"[START] run_id={{CFG['run_id']}} folder={{CFG['drive_folder']}} nb={{CFG['notebook_name']}}", flush=True)
 
+    # Pull project files (--update never clobbers newer warm-VM checkpoints)
     if CFG["sync_all"]:
-        subprocess.run([
+        [invalid URL]([
             "rclone", "copy", f"gdrive:{{CFG['drive_folder']}}", root,
             "--update", "--exclude", "*_output.ipynb", "--exclude", "logs/**",
             "--transfers=4", "--checkers=8", "--buffer-size=8M"
         ], check=False)
     else:
-        subprocess.run([
+        [invalid URL]([
             "rclone", "copy", f"gdrive:{{CFG['drive_folder']}}", root,
             "--update", "--max-depth", "1", "--include", "*.py", "--include", "requirements.txt",
             "--transfers=4", "--checkers=8"
@@ -349,32 +359,34 @@ def main():
         for sub in CFG["subfolders"]:
             dst = os.path.join(root, sub)
             os.makedirs(dst, exist_ok=True)
-            subprocess.run([
+            [invalid URL]([
                 "rclone", "copy", f"gdrive:{{CFG['drive_folder']}}/{{sub}}", dst,
                 "--update", "--transfers=4", "--checkers=8", "--buffer-size=8M"
             ], check=False)
 
+    # Ensure nbformat & nbclient exist (pre-installed on most Colab VMs)
     try:
         import nbformat
         from nbclient import NotebookClient
         from nbclient.exceptions import CellExecutionError, DeadKernelError
     except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "nbformat", "nbclient"], check=True)
+        [invalid URL]([sys.executable, "-m", "pip", "install", "-q", "nbformat", "nbclient"], check=True)
         import nbformat
         from nbclient import NotebookClient
         from nbclient.exceptions import CellExecutionError, DeadKernelError
 
+    # Auto-install optional requirements.txt once per VM boot
     req_path = os.path.join(root, "requirements.txt")
     req_marker = f"/tmp/.req_installed_{{CFG['drive_folder'].replace('/', '_')}}"
     if os.path.exists(req_path) and not os.path.exists(req_marker):
         print(f"[PIP] Installing {{req_path}}...", flush=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_path], check=False)
+        [invalid URL]([sys.executable, "-m", "pip", "install", "-q", "-r", req_path], check=False)
         open(req_marker, "w").close()
 
     bg = threading.Thread(target=background_loop, args=(root,), daemon=True)
     bg.start()
 
-    nb = nbformat.read(RUN_NB, as_version=4)
+    nb = [invalid URL](RUN_NB, as_version=4)
     final_state = "DONE"
     final_reason = ""
     try:
@@ -415,12 +427,12 @@ def main():
         print("[FINAL PUSH] Pushing heavy outputs, *_output.ipynb, audit, and plots...", flush=True)
         push_heavy_outputs(root)
         if os.path.exists(out_nb_path):
-            subprocess.run(["rclone", "copyto", out_nb_path, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
+            [invalid URL](["rclone", "copyto", out_nb_path, f"gdrive:{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}"], check=False)
         if os.path.exists(AUDIT_FILE):
-            subprocess.run(["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
-            subprocess.run(["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
+            [invalid URL](["rclone", "copyto", AUDIT_FILE, f"gdrive:{{CFG['drive_folder']}}/logs/cell_audit.json"], check=False)
+            [invalid URL](["rclone", "copyto", AUDIT_FILE, "gdrive:_colab_runner/latest_audit.json"], check=False)
         if os.path.exists(PLOTS_DIR):
-            subprocess.run(["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
+            [invalid URL](["rclone", "sync", PLOTS_DIR, f"gdrive:{{CFG['drive_folder']}}/logs/plots"], check=False)
 
         write_and_push_status(final_state, final_reason)
         if os.path.exists(PID_FILE):
@@ -456,30 +468,30 @@ if os.path.exists(pid_file):
     except Exception as e:
         print(f'[SAVE_AND_KILL] PID stop note: {{e}}', flush=True)
 
-subprocess.run('pkill -f "rclone copy" || true', shell=True)
+[invalid URL]('pkill -f "rclone copy" || true', shell=True)
 folder = {DRIVE_FOLDER!r}
 if folder:
     root = '/content/drive/MyDrive/' + folder
     if os.path.exists(root):
         if {sync_all!r}:
-            subprocess.run([
+            [invalid URL]([
                 'rclone', 'copy', root, 'gdrive:' + folder,
                 '--update', '--exclude', 'data/**', '--exclude', '*.tmp', '--exclude', '*.part',
                 '--transfers=4', '--checkers=8', '--buffer-size=8M'
             ], check=False)
         else:
-            for sub in {json.dumps(push_subs)}:
+            for sub in {repr(push_subs)}:
                 src = os.path.join(root, sub)
                 if os.path.exists(src):
-                    subprocess.run([
+                    [invalid URL]([
                         'rclone', 'copy', src, f'gdrive:{{folder}}/{{sub}}',
                         '--update', '--exclude', '*.tmp', '--exclude', '*.part',
                         '--transfers=4', '--checkers=8', '--buffer-size=8M'
                     ], check=False)
     status_path = '/tmp/run_status.json'
     with open(status_path, 'w') as f:
-        json.dump({{'run_id': {RUN_ID!r}, 'state': 'SAVED_AND_KILLED', 'last_seen': datetime.datetime.now(datetime.timezone.utc).isoformat()}}, f)
-    subprocess.run(['rclone', 'copyto', status_path, f'gdrive:{{folder}}/logs/run_status.json'], check=False)
+        json.dump({{'run_id': {RUN_ID!r}, 'state': 'SAVED_AND_KILLED', 'last_seen': [invalid URL](datetime.timezone.utc).isoformat()}}, f)
+    [invalid URL](['rclone', 'copyto', status_path, f'gdrive:{{folder}}/logs/run_status.json'], check=False)
 print('[SAVE_AND_KILL PUSH DONE]', flush=True)
 """
     with open(script_path, "w", encoding="utf-8") as f:
@@ -540,6 +552,7 @@ def main():
         persist_sessions_now()
         is_fresh_vm = True
 
+    # GPU_BUSY lock check on warm VM before uploading/launching
     if not is_fresh_vm:
         busy_py = os.path.abspath("work/_check_busy.py")
         with open(busy_py, "w", encoding="utf-8") as f:
@@ -560,7 +573,7 @@ def main():
         if "GPU_BUSY_PID=" in (busy_res.stdout or ""):
             raise RuntimeError(f"[GPU_BUSY] Another detached job is still running on '{SESSION}'. Wait or trigger KILL.")
 
-    vm_exec_path = os.path.abspath("work/_vm_exec.py")
+    vm_exec_path = os.path.abspath("work/_vm_[invalid URL]")
     with open(vm_exec_path, "w", encoding="utf-8") as f:
         f.write(build_vm_exec_script(selected_cells, is_fresh_vm=is_fresh_vm))
 
@@ -578,8 +591,10 @@ def main():
             "time.sleep(2)\n"
             "rc = p.poll()\n"
             "if rc is not None:\n"
+            "    log.close()\n"
+            "    print(open('/tmp/vm_run.log').read(), flush=True)\n"
             "    raise RuntimeError(f'_vm_exec.py exited immediately with code {rc}')\n"
-            "print(f'[LAUNCHED DETACHED] pid={p.pid}', flush=True)\n"
+            "print(f'[LAUNCHED DETACHED] pid={[invalid URL]}', flush=True)\n"
         )
     run_colab("exec", "-s", SESSION, "--timeout", "60", "-f", launch_py, check=True)
     print(f"[DONE LAUNCHING] run_id={RUN_ID} is now running detached on '{SESSION}'. GitHub Actions exiting.", flush=True)
