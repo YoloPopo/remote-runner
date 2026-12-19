@@ -83,7 +83,6 @@ jobs:
         id: colab_run
         env:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/colab_adc.json
-          RCLONE_CONF_PATH: ${{ env.HOME }}/.config/rclone/rclone.conf
           DRIVE_FOLDER: ${{ inputs.drive_folder }}
           NOTEBOOK_NAME: ${{ inputs.notebook_name }}
           GPU_TYPE: ${{ inputs.gpu }}
@@ -91,7 +90,8 @@ jobs:
           CELL_TIMEOUT: ${{ inputs.timeout }}
           SYNC_SUBFOLDERS: ${{ inputs.sync_subfolders }}
         run: |
-          python3 -u scripts/drive_colab_runner.py 2>&1 | tee work/run.log
+          set -o pipefail
+          RCLONE_CONF_PATH="$HOME/.config/rclone/rclone.conf" python3 -u scripts/drive_colab_runner.py 2>&1 | tee work/run.log
 
       - name: Upload executed notebook back to Google Drive (even on failure)
         if: always()
