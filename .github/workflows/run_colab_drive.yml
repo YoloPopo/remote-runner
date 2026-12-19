@@ -1,4 +1,4 @@
-name: Universal Colab Runner (Attached Relay v3.5.3)
+name: Universal Colab Runner (Attached Relay v3.5.4 — 45m Stay-Attached Idle Loop)
 
 on:
   workflow_dispatch:
@@ -191,6 +191,10 @@ jobs:
           SYNC_SUBFOLDERS: ${{ inputs.sync_subfolders }}
           SYNC_INTERVAL_SEC: ${{ inputs.sync_interval_sec }}
           RUN_ID: ${{ inputs.run_id }}
+          IDLE_TIMEOUT_MIN: "45"
+          NOTIFY_RELAY_URL: ${{ secrets.NOTIFY_RELAY_URL }}
+          NOTIFY_RELAY_SECRET: ${{ secrets.NOTIFY_RELAY_SECRET }}
+          NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
         run: |
           set -o pipefail
           RCLONE_CONF_PATH="$HOME/.config/rclone/rclone.conf" \
@@ -232,7 +236,7 @@ jobs:
           TASK_OUTCOME: ${{ steps.exec_task.outcome }}
           GH_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [ -n "$NOTIFY_RELAY_URL" ] && [ -n "$NOTIFY_RELAY_SECRET" ] && [ -n "$NOTIFY_TO" ]; then
+          if [ ! -f "work/.notified_in_runner" ] && [ -n "$NOTIFY_RELAY_URL" ] && [ -n "$NOTIFY_RELAY_SECRET" ] && [ -n "$NOTIFY_TO" ]; then
             if [ "$ACTION" = "RUN" ] || [ "$ACTION" = "RELAY" ]; then
               python3 - << 'EOF' > /dev/null 2>&1 || true
           import datetime, json, os, subprocess, tempfile, urllib.request
