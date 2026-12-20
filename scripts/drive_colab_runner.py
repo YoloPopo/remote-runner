@@ -1,12 +1,21 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.8.1 — ABORT_BATCH + 10-Min/Per-Cell PROGRESS Events + Pure-Python Drive v3 API + 45-Min Warm Idle Loop).
+Universal Attached Colab Runner for GitHub Actions (v3.8.2 — Fixed next_cmd.json Schema + Full Subdir Sync + ABORT_BATCH + 10-Min/Per-Cell PROGRESS + Pure-Python Drive v3 API + 45-Min Warm Idle Loop).
+
+Upgrades in v3.8.2 over v3.8.1:
+- Fixes `next_cmd.json` silent-ignore bug in both `_check_abort_cmd()` and the `IDLE_WAIT` loop:
+  - Accepts both `"cmd"` and `"action"` keys (normalizing `"RUN_CELLS"` -> `"RUN"`), and both `"notebook_name"` and `"notebook"` keys.
+  - Logs `[NEXT_CMD WARN]` if a command type is unrecognized instead of silently dropping it.
+  - Respects boolean `"reset_kernel": true` in `next_cmd.json` in addition to `RESET:` cell prefix.
+- Fixes `NEXT_CMD` `RUN` subfolder sync:
+  - Previously only synced `max_depth=1` (`*.py`, `requirements.txt`), missing updates in `src/`, `configs/`, `tests/`.
+  - Now syncs the full project directory (matching `sync_all` / `subfolders`, excluding `*_output.ipynb` and `logs/**`) before running the next batch so modified modules in subdirectories hot-reload cleanly.
 
 Upgrades in v3.8.1 over v3.8.0:
 - Adds `cmd: "ABORT_BATCH"` (also accepts `"ABORT"` / `"CANCEL_BATCH"`) via `_colab_runner/next_cmd.json`:
-    - Polled every 20s mid-cell and between every cell in a batch.
-    - Cleanly interrupts an active cell via SIGINT (or halts before the next cell), pushes completed outputs/audit, emits `ABORTED` `[COLAB_JOB_EVENT]`, and keeps the persistent kernel warm (RAM/VRAM preserved) in the 45-min idle loop.
+  - Polled every 20s mid-cell and between every cell in a batch.
+  - Cleanly interrupts an active cell via SIGINT (or halts before the next cell), pushes completed outputs/audit, emits `ABORTED` `[COLAB_JOB_EVENT]`, and keeps the persistent kernel warm (RAM/VRAM preserved) in the 45-min idle loop.
 - Adds `[COLAB_JOB_EVENT] ... | PROGRESS` notifications:
-    - Fired automatically right after every intermediate cell finishes and syncs to Drive, AND every `PROGRESS_NOTIFY_SEC` (default 600s = 10 min) during long-running cells after a fresh heavy Drive sync, so Gemini can inspect outputs and decide whether to continue, debug, or send `ABORT_BATCH`.
+  - Fired automatically right after every intermediate cell finishes and syncs to Drive, AND every `PROGRESS_NOTIFY_SEC` (default 600s = 10 min) during long-running cells after a fresh heavy Drive sync, so Gemini can inspect outputs and decide whether to continue, debug, or send `ABORT_BATCH`.
 
 Upgrades in v3.8.0 over v3.7.0:
 - Eliminates `rclone` completely from inside the Colab GPU VM (resolves Dec 2026 Colab
@@ -19,18 +28,17 @@ Upgrades in v3.8.0 over v3.7.0:
 
 Upgrades in v3.6.1 over v3.6.0:
 - Transient WebSocket drop resilience in `attach_and_relay()`:
-    - Automatically reconnects up to 5 times (5s backoff) if `colab exec` drops with
+  - Automatically reconnects up to 5 times (5s backoff) if `colab exec` drops with
       `RuntimeError: Connection was lost.` before `job_result.json` or handoff, keeping
       the detached VM worker alive well inside Colab's ~60s grace window.
 - Python 3.13-safe hot-reload for persistent kernels:
-    - Replaces IPython `%autoreload 2` (broken on Colab Python 3.13 due to removed stdlib `imp`)
+  - Replaces IPython `%autoreload 2` (broken on Colab Python 3.13 due to removed stdlib `imp`)
       with a stdlib `importlib.reload()` hook that reloads only modified `.py` modules inside
       the project folder before each cell while keeping all RAM/VRAM tensors & variables intact.
 
 Retains all v3.6.0 / v3.5.2 features:
 - Project-scoped persistent Jupyter kernel (`/tmp/persistent_kernel_<project>.json`) across rows.
 - Explicit `RESET:` prefix in `cells` (e.g. `RESET:1`) for manual kernel resets.
-- Unconditional `/content/.rclone.conf` upload on every RUN.
 - Silent public stdout, non-overwriting Drive log archives, 90s-early overlapping 5h baton relay,
   `cell_timeout_sec = 0` -> unlimited, and live `Colab_Job_Queue!Config` sync.
 """
@@ -481,7 +489,6 @@ while True:
         print(f"[WATCH] alive hop={{HOP}} elapsed={{int(time.time()-start)}}s", flush=True)
     time.sleep(2)
 '''
-
 
 
 GDRIVE_OAUTH_LOCAL = os.path.abspath("work/_gdrive_oauth.json")
@@ -999,7 +1006,6 @@ class DriveClient:
             rel_dir = os.path.relpath(cur_root, local_dir).replace("\\", "/")
             if rel_dir == ".":
                 rel_dir = ""
-            # Prune excluded subdirectories
             kept_dirs = []
             for d in dirnames:
                 d_rel = f"{rel_dir}/{d}" if rel_dir else d
@@ -1396,6 +1402,47 @@ def log(msg):
                 lf.write(line + "\\n")
         except Exception:
             pass
+
+
+def _parse_next_cmd_type(cmd_obj):
+    # Accept both "cmd" and "action" keys; normalize RUN_CELLS -> RUN.
+    raw = str(cmd_obj.get("cmd") or cmd_obj.get("action") or "").strip().upper()
+    if raw == "RUN_CELLS":
+        return "RUN"
+    return raw
+
+
+def _sync_project_from_drive(folder, dst_root):
+    os.makedirs(dst_root, exist_ok=True)
+    if CFG["sync_all"]:
+        n_dl = DRIVE.copy_download_dir(
+            folder,
+            dst_root,
+            excludes=["*_output.ipynb", "logs/**"],
+            update=True,
+            workers=4,
+        )
+        log(f"[DRIVE SYNC] Downloaded {{n_dl}} updated file(s) from {{folder}}.")
+    else:
+        n_top = DRIVE.copy_download_dir(
+            folder,
+            dst_root,
+            max_depth=1,
+            includes=["*.py", "requirements.txt"],
+            update=True,
+            workers=4,
+        )
+        n_sub = 0
+        for sub in CFG["subfolders"]:
+            dst = os.path.join(dst_root, sub)
+            os.makedirs(dst, exist_ok=True)
+            n_sub += DRIVE.copy_download_dir(
+                f"{{folder}}/{{sub}}",
+                dst,
+                update=True,
+                workers=4,
+            )
+        log(f"[DRIVE SYNC] Downloaded {{n_top}} root + {{n_sub}} subfolder file(s).")
 
 
 def _pid_alive(pid):
@@ -1821,7 +1868,7 @@ def _check_abort_cmd(interrupt_if_running=True):
         if DRIVE.copyto_download("_colab_runner/next_cmd.json", tmp_path) and os.path.exists(tmp_path):
             cmd_obj = json.load(open(tmp_path, "r", encoding="utf-8"))
             cmd_id = str(cmd_obj.get("cmd_id", "")).strip()
-            cmd_type = str(cmd_obj.get("cmd", "")).strip().upper()
+            cmd_type = _parse_next_cmd_type(cmd_obj)
             if cmd_id and cmd_id != CMD_STATE["last_cmd_id"] and cmd_type in ("ABORT_BATCH", "ABORT", "CANCEL_BATCH"):
                 CMD_STATE["last_cmd_id"] = cmd_id
                 CMD_STATE["abort_cmd_id"] = cmd_id
@@ -1874,7 +1921,7 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.8.1 (ABORT_BATCH + 10m/cell PROGRESS + pure-Python Drive v3 API, stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.8.2 (fixed next_cmd schema + full subdir sync + ABORT_BATCH + 10m/cell PROGRESS + pure-Python Drive v3 API, stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
@@ -1887,35 +1934,7 @@ def main():
     log(f"[START] run_id={{CFG['run_id']}} folder={{CFG['drive_folder']}} nb={{CFG['notebook_name']}} cells={{CFG['cells_spec']}} reset_kernel={{CFG['reset_kernel']}}")
 
     try:
-        if CFG["sync_all"]:
-            n_dl = DRIVE.copy_download_dir(
-                CFG["drive_folder"],
-                root,
-                excludes=["*_output.ipynb", "logs/**"],
-                update=True,
-                workers=4,
-            )
-            log(f"[DRIVE SYNC] Downloaded {{n_dl}} updated file(s) from {{CFG['drive_folder']}}.")
-        else:
-            n_top = DRIVE.copy_download_dir(
-                CFG["drive_folder"],
-                root,
-                max_depth=1,
-                includes=["*.py", "requirements.txt"],
-                update=True,
-                workers=4,
-            )
-            n_sub = 0
-            for sub in CFG["subfolders"]:
-                dst = os.path.join(root, sub)
-                os.makedirs(dst, exist_ok=True)
-                n_sub += DRIVE.copy_download_dir(
-                    f"{{CFG['drive_folder']}}/{{sub}}",
-                    dst,
-                    update=True,
-                    workers=4,
-                )
-            log(f"[DRIVE SYNC] Downloaded {{n_top}} root + {{n_sub}} subfolder file(s).")
+        _sync_project_from_drive(CFG["drive_folder"], root)
     except Exception as e:
         log(f"[DRIVE SYNC WARN] {{e}}")
 
@@ -2144,7 +2163,7 @@ def main():
                 if DRIVE.copyto_download("_colab_runner/next_cmd.json", next_cmd_local) and os.path.exists(next_cmd_local):
                     cmd_obj = json.load(open(next_cmd_local, "r", encoding="utf-8"))
                     cmd_id = str(cmd_obj.get("cmd_id", "")).strip()
-                    cmd_type = str(cmd_obj.get("cmd", "")).strip().upper()
+                    cmd_type = _parse_next_cmd_type(cmd_obj)
                     if cmd_id and cmd_id != CMD_STATE["last_cmd_id"]:
                         CMD_STATE["last_cmd_id"] = cmd_id
                         if cmd_type in ("ABORT_BATCH", "ABORT", "CANCEL_BATCH"):
@@ -2160,20 +2179,16 @@ def main():
                             break
                         if cmd_type == "RUN":
                             n_folder = str(cmd_obj.get("drive_folder", CFG["drive_folder"])).strip() or CFG["drive_folder"]
-                            n_nb = str(cmd_obj.get("notebook_name", CFG["notebook_name"])).strip() or CFG["notebook_name"]
+                            n_nb = str(cmd_obj.get("notebook_name") or cmd_obj.get("notebook") or CFG["notebook_name"]).strip() or CFG["notebook_name"]
                             n_cells = str(cmd_obj.get("cells", "all")).strip() or "all"
                             n_run_id = str(cmd_obj.get("run_id", cmd_id)).strip() or cmd_id
-                            log(f"[NEXT_CMD] Received RUN cmd_id={{cmd_id}} folder={{n_folder}} nb={{n_nb}} cells={{n_cells}}")
+                            n_reset_flag = bool(cmd_obj.get("reset_kernel", False))
+                            log(f"[NEXT_CMD] Received RUN cmd_id={{cmd_id}} folder={{n_folder}} nb={{n_nb}} cells={{n_cells}} reset_kernel={{n_reset_flag}}")
                             root = "/content/drive/MyDrive/" + n_folder
-                            os.makedirs(root, exist_ok=True)
-                            DRIVE.copy_download_dir(
-                                n_folder,
-                                root,
-                                max_depth=1,
-                                includes=["*.py", "requirements.txt"],
-                                update=True,
-                                workers=4,
-                            )
+                            try:
+                                _sync_project_from_drive(n_folder, root)
+                            except Exception as se:
+                                log(f"[NEXT_CMD SYNC WARN] {{se}}")
                             nb_full = "/tmp/_next_full.ipynb"
                             nb_filt = "/tmp/_next_run.ipynb"
                             if os.path.exists(nb_full):
@@ -2182,9 +2197,9 @@ def main():
                             if not os.path.exists(nb_full):
                                 final_state, final_reason = "FAILED", f"Missing notebook {{n_folder}}/{{n_nb}}"
                             else:
-                                _filter_nb_vm(nb_full, nb_filt, n_cells)
-                                _, n_rst = _parse_cells_spec_vm(n_cells, len([c for c in json.load(open(nb_full, "r", encoding="utf-8")).get("cells", []) if c.get("cell_type") == "code"]))
-                                final_state, final_reason = _run_one_job(nb_filt, n_run_id, n_cells, n_rst, n_folder, n_nb)
+                                sel, n_rst = _filter_nb_vm(nb_full, nb_filt, n_cells)
+                                CFG["selected_cells"] = sel
+                                final_state, final_reason = _run_one_job(nb_filt, n_run_id, n_cells, (n_rst or n_reset_flag), n_folder, n_nb)
                             ev = {{
                                 "state": final_state,
                                 "drive_folder": n_folder,
@@ -2197,6 +2212,7 @@ def main():
                             idle_start = time.time()
                             last_idle_log = idle_start
                             continue
+                        log(f"[NEXT_CMD WARN] Unrecognized cmd/action={{cmd_type!r}} in cmd_id={{cmd_id}}; expected RUN, ABORT_BATCH, or SAVE_AND_KILL.")
             except Exception as e:
                 log(f"[IDLE_WAIT WARN] {{e}}")
             time.sleep(idle_poll_sec)
