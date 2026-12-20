@@ -1,5 +1,13 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.8.2 — Fixed next_cmd.json Schema + Full Subdir Sync + ABORT_BATCH + 10-Min/Per-Cell PROGRESS + Pure-Python Drive v3 API + 45-Min Warm Idle Loop).
+Universal Attached Colab Runner for GitHub Actions (v3.8.3 — Orphaned [?] Runtime Reaping + Read-Only Session Probe + Deterministic next_cmd Trash + Full Subdir Sync + ABORT_BATCH + 10-Min/Per-Cell PROGRESS + Pure-Python Drive v3 API + 45-Min Warm Idle Loop).
+
+Upgrades in v3.8.3 over v3.8.2:
+- Fixes orphaned Colab GPU runtime leak (`Allocation refused (precondition failed)`):
+  - `verify_colab_auth()` now runs `colab sessions` against a temporary read-only copy of `colab_sessions.json` so CLI stale-session pruning never clobbers `CONFIG_PATH` before `KILL`, `SAVE_AND_KILL`, or `probe_session_alive()` runs.
+  - Adds `reap_untracked_colab_runtimes()`, which parses `[?] <runtime_id>` entries from `colab sessions` and stops them directly via `colab stop <runtime_id>` (with `-s` fallback).
+  - Wires orphan reaping into `KILL`, `STOP`, `SAVE_AND_KILL`, and `provision_fresh_session()` (both proactively before `colab new` and as an automatic retry fallback on `Allocation refused` / `precondition failed`).
+- Hardens `next_cmd.json` consumption on Drive:
+  - Adds `DriveClient.trash_all_by_name()` so consumed `next_cmd.json` files (and any older same-name duplicates in `_colab_runner/`) are trashed immediately after being handled.
 
 Upgrades in v3.8.2 over v3.8.1:
 - Fixes `next_cmd.json` silent-ignore bug in both `_check_abort_cmd()` and the `IDLE_WAIT` loop:
@@ -48,6 +56,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -230,6 +239,69 @@ def run_colab(*args, check=True, capture=False):
     return res
 
 
+def run_colab_sessions_readonly():
+    """Run `colab sessions` against a temp copy so CLI pruning never wipes CONFIG_PATH."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp_cfg = os.path.join(td, "colab_sessions.json")
+        if os.path.exists(CONFIG_PATH):
+            shutil.copy2(CONFIG_PATH, tmp_cfg)
+        else:
+            with open(tmp_cfg, "w", encoding="utf-8") as f:
+                f.write("{}")
+        cmd = ["colab", "--config", tmp_cfg, "--auth=adc", "sessions"]
+        print(f"\n>>> {' '.join(cmd)} (read-only snapshot)", flush=True)
+        res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if res.stdout:
+            print(res.stdout.strip(), flush=True)
+        if res.stderr:
+            print(res.stderr.strip(), flush=True)
+        return res
+
+
+def reap_untracked_colab_runtimes() -> int:
+    """Detect and terminate orphaned remote Colab runtimes listed as `[?] <id>`."""
+    res = run_colab_sessions_readonly()
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    orphans = re.findall(r"^\s*\[\?\]\s+(\S+)", combined, flags=re.MULTILINE)
+    if not orphans:
+        return 0
+    stopped = 0
+    for runtime_id in orphans:
+        print(f"[REAP] Stopping untracked remote runtime: {runtime_id}", flush=True)
+        r = run_colab("stop", runtime_id, check=False, capture=True)
+        if r.returncode != 0:
+            r = run_colab("stop", "-s", runtime_id, check=False, capture=True)
+        if r.returncode == 0:
+            stopped += 1
+        else:
+            err_txt = ((r.stderr or "") + " " + (r.stdout or "")).strip()
+            print(f"[REAP WARN] Could not stop {runtime_id}: {err_txt[:300]}", flush=True)
+    return stopped
+
+
+def provision_fresh_session(new_args: list[str]) -> None:
+    """Stop local + untracked runtimes and allocate a fresh Colab VM, retrying once on precondition failure."""
+    run_colab("stop", "-s", SESSION, check=False, capture=True)
+    reaped = reap_untracked_colab_runtimes()
+    if reaped > 0:
+        print(f"[REAP] Cleared {reaped} untracked runtime(s); waiting 6s before provisioning...", flush=True)
+        time.sleep(6)
+
+    res = run_colab(*new_args, check=False, capture=True)
+    if res.returncode == 0:
+        return
+
+    combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
+    if "allocation refused" in combined or "precondition failed" in combined:
+        print("[REAP] Allocation refused (precondition failed) — re-checking for untracked runtimes and retrying once...", flush=True)
+        reap_untracked_colab_runtimes()
+        time.sleep(8)
+        run_colab(*new_args, check=True, capture=True)
+        return
+
+    raise RuntimeError(f"Command failed (exit {res.returncode}): colab {' '.join(new_args)}")
+
+
 def push_launch_log_now():
     if os.path.exists(LAUNCH_LOG_PATH):
         subprocess.run(
@@ -392,7 +464,7 @@ def dispatch_relay_action(hop: int, relay_token: str) -> bool:
 
 
 def verify_colab_auth():
-    res = run_colab("sessions", check=False, capture=True)
+    res = run_colab_sessions_readonly()
     combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
     if res.returncode != 0 and any(k in combined for k in ("invalid_grant", "refresherror", "401", "unauthorized", "credentials")):
         raise RuntimeError("[AUTH ERROR] COLAB_ADC_JSON is invalid or expired.")
@@ -732,7 +804,7 @@ class DriveClient:
                 break
         return items
 
-    def _find_child(self, parent_id: str, name: str, is_folder: bool | None = None) -> dict | None:
+    def _find_children(self, parent_id: str, name: str, is_folder: bool | None = None, limit: int = 20) -> list[dict]:
         q = f"'{_escape_q(parent_id)}' in parents and name = '{_escape_q(name)}' and trashed = false"
         if is_folder is True:
             q += f" and mimeType = '{FOLDER_MIME}'"
@@ -742,14 +814,39 @@ class DriveClient:
             "q": q,
             "fields": "files(id, name, mimeType, size, modifiedTime)",
             "orderBy": "modifiedTime desc",
-            "pageSize": "5",
+            "pageSize": str(limit),
             "supportsAllDrives": "true",
             "includeItemsFromAllDrives": "true",
         }
         url = f"{DRIVE_API}/files?{urllib.parse.urlencode(params)}"
         _, _, raw = self._request("GET", url)
-        files = json.loads(raw.decode("utf-8")).get("files", [])
+        return json.loads(raw.decode("utf-8")).get("files", [])
+
+    def _find_child(self, parent_id: str, name: str, is_folder: bool | None = None) -> dict | None:
+        files = self._find_children(parent_id, name, is_folder=is_folder, limit=5)
         return files[0] if files else None
+
+    def trash_all_by_name(self, remote_path: str) -> int:
+        """Trash all non-trashed files matching remote_path (prevents stale duplicate shadowing)."""
+        norm = "/".join(p for p in remote_path.strip("/").split("/") if p)
+        if "/" in norm:
+            parent_rel, fname = norm.rsplit("/", 1)
+        else:
+            parent_rel, fname = "", norm
+        parent_id = self.resolve_folder(parent_rel, create=False)
+        if not parent_id:
+            return 0
+        matches = self._find_children(parent_id, fname, is_folder=False, limit=50)
+        trashed = 0
+        body = json.dumps({"trashed": True}).encode("utf-8")
+        for item in matches:
+            try:
+                url = f"{DRIVE_API}/files/{item['id']}?supportsAllDrives=true"
+                self._request("PATCH", url, data=body, headers={"Content-Type": "application/json; charset=UTF-8"})
+                trashed += 1
+            except Exception:
+                pass
+        return trashed
 
     def _create_folder(self, parent_id: str, name: str) -> str:
         meta = json.dumps({
@@ -1412,6 +1509,15 @@ def _parse_next_cmd_type(cmd_obj):
     return raw
 
 
+def _consume_next_cmd_on_drive():
+    try:
+        n_tr = DRIVE.trash_all_by_name("_colab_runner/next_cmd.json")
+        if n_tr:
+            log(f"[NEXT_CMD] Consumed and trashed {{n_tr}} next_cmd.json file(s) on Drive.")
+    except Exception as te:
+        log(f"[NEXT_CMD TRASH WARN] {{te}}")
+
+
 def _sync_project_from_drive(folder, dst_root):
     os.makedirs(dst_root, exist_ok=True)
     if CFG["sync_all"]:
@@ -1512,6 +1618,7 @@ def _hot_reload_project_modules(kc, root):
     # Python 3.13-safe module hot-reload (no stdlib `imp` dependency)
     code = (
         "import importlib, os, sys\\n"
+        "importlib.invalidate_caches()\\n"
         f"_root = os.path.abspath({{root!r}})\\n"
         "_mtimes = globals().setdefault('_COLAB_MOD_MTIMES', {{}})\\n"
         "for _name, _mod in list(sys.modules.items()):\\n"
@@ -1875,6 +1982,7 @@ def _check_abort_cmd(interrupt_if_running=True):
                 CMD_STATE["abort_reason"] = str(cmd_obj.get("reason", "")).strip() or f"Aborted by next_cmd ({{cmd_id}})"
                 ABORT_EVENT.set()
                 log(f"[ABORT_BATCH] Received {{cmd_type}} (cmd_id={{cmd_id}}): {{CMD_STATE['abort_reason']}}")
+                _consume_next_cmd_on_drive()
                 kpid = CMD_STATE.get("kernel_pid")
                 if interrupt_if_running and kpid and _pid_alive(kpid):
                     try:
@@ -1921,7 +2029,7 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.8.2 (fixed next_cmd schema + full subdir sync + ABORT_BATCH + 10m/cell PROGRESS + pure-Python Drive v3 API, stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.8.3 (orphan reap + readonly session probe + next_cmd trash + full subdir sync + ABORT_BATCH + 10m/cell PROGRESS + pure-Python Drive v3 API, stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
@@ -2166,6 +2274,7 @@ def main():
                     cmd_type = _parse_next_cmd_type(cmd_obj)
                     if cmd_id and cmd_id != CMD_STATE["last_cmd_id"]:
                         CMD_STATE["last_cmd_id"] = cmd_id
+                        _consume_next_cmd_on_drive()
                         if cmd_type in ("ABORT_BATCH", "ABORT", "CANCEL_BATCH"):
                             log(f"[NEXT_CMD] Received {{cmd_type}} (cmd_id={{cmd_id}}) while idle — kernel remains warm.")
                             continue
@@ -2238,8 +2347,7 @@ def run_relay_test():
             pass
     total_sec = handoff_sec + 90
     print(f"[RELAY_TEST] Running {total_sec}s GPU test with early overlapping handoff (handoff={handoff_sec}s)...", flush=True)
-    run_colab("stop", "-s", SESSION, check=False)
-    run_colab("new", "-s", SESSION, "--gpu", GPU_TYPE)
+    provision_fresh_session(["new", "-s", SESSION, "--gpu", GPU_TYPE])
     persist_sessions_now()
 
     launch_py = os.path.abspath("work/_launch_relay_test.py")
@@ -2350,9 +2458,10 @@ def main():
         return
 
     if ACTION in ("KILL", "STOP"):
-        run_colab("stop", "-s", SESSION, check=False)
+        run_colab("stop", "-s", SESSION, check=False, capture=True)
+        reaped = reap_untracked_colab_runtimes()
         persist_sessions_now()
-        print(f"[KILLED] Session '{SESSION}' terminated immediately.", flush=True)
+        print(f"[KILLED] Session '{SESSION}' terminated immediately (reaped {reaped} untracked runtime(s)).", flush=True)
         return
 
     if ACTION == "SAVE_AND_KILL":
@@ -2361,9 +2470,10 @@ def main():
             graceful_save_and_kill_vm()
         else:
             print(f"[SAVE_AND_KILL] Session '{SESSION}' already stopped or unreachable.", flush=True)
-        run_colab("stop", "-s", SESSION, check=False)
+        run_colab("stop", "-s", SESSION, check=False, capture=True)
+        reaped = reap_untracked_colab_runtimes()
         persist_sessions_now()
-        print(f"[SAVED & KILLED] Session '{SESSION}' shut down cleanly.", flush=True)
+        print(f"[SAVED & KILLED] Session '{SESSION}' shut down cleanly (reaped {reaped} untracked runtime(s)).", flush=True)
         return
 
     if ACTION == "HEARTBEAT":
@@ -2391,13 +2501,12 @@ def main():
         is_fresh_vm = False
     else:
         print(f"[BOOT] Provisioning fresh {GPU_TYPE} (high_mem={HIGH_MEM})...", flush=True)
-        run_colab("stop", "-s", SESSION, check=False)
         new_args = ["new", "-s", SESSION]
         if GPU_TYPE.lower() != "none":
             new_args += ["--gpu", GPU_TYPE]
         if HIGH_MEM:
             new_args.append("--high-mem")
-        run_colab(*new_args)
+        provision_fresh_session(new_args)
         persist_sessions_now()
         is_fresh_vm = True
 
