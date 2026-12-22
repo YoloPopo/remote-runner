@@ -1,10 +1,10 @@
-name: Universal Colab Runner (Attached Relay v3.5.4 — 45m Stay-Attached Idle Loop)
+name: Universal Colab Runner (Attached Relay v4.2.0 — Full Parallel Multi-Session + Live Sessions Registry)
 
 on:
   workflow_dispatch:
     inputs:
       action:
-        description: "RUN, RELAY, HEARTBEAT, SAVE_AND_KILL, KILL, or STOP"
+        description: "RUN, RELAY, HEARTBEAT, SAVE_AND_KILL, KILL, STOP, KILL_ALL, LIST_SESSIONS, or REAP_ORPHANS"
         required: true
         default: "RUN"
         type: choice
@@ -15,13 +15,16 @@ on:
           - SAVE_AND_KILL
           - KILL
           - STOP
+          - KILL_ALL
+          - LIST_SESSIONS
+          - REAP_ORPHANS
       session_name:
-        description: "Persistent Colab session name"
+        description: "Persistent Colab session name (e.g., colab_t4, colab_cpu_1, colab_cpu_2, colab_cpu_3)"
         required: false
         default: "colab_t4"
         type: string
       drive_folder:
-        description: "Google Drive folder under MyDrive (e.g., LCD_Benchmark)"
+        description: "Google Drive folder under MyDrive (e.g., Adaptive_Synergy)"
         required: false
         default: ""
         type: string
@@ -36,16 +39,17 @@ on:
         default: "all"
         type: string
       gpu:
-        description: "Colab accelerator (T4, L4, A100, H100, or none)"
+        description: "Colab accelerator (none/CPU, T4, G4, A100, or H100 — no L4/TPU)"
         required: false
-        default: "T4"
+        default: "none"
         type: choice
         options:
+          - none
+          - CPU
           - T4
-          - L4
+          - G4
           - A100
           - H100
-          - none
       high_mem:
         description: "Request high-RAM machine shape (false = standard RAM)"
         required: false
@@ -76,7 +80,7 @@ permissions:
   contents: read
   actions: write
 
-# Unique group per run/action so RELAY and KILL can overlap without blocking
+# Unique group per session/run/action so 1 GPU + multiple CPU workers, RELAY, LIST_SESSIONS, and KILL run in parallel
 concurrency:
   group: colab-${{ inputs.session_name || 'colab_t4' }}-${{ inputs.action }}-${{ github.run_id }}
   cancel-in-progress: false
@@ -159,13 +163,18 @@ jobs:
           test -s "$HOME/.config/rclone/rclone.conf"
           echo "Credentials configured."
 
-      - name: Sync session state from Drive
+      - name: Sync per-session state from Drive
         env:
           ACTION: ${{ inputs.action }}
+          SESSION_NAME: ${{ inputs.session_name }}
           DRIVE_FOLDER: ${{ inputs.drive_folder }}
           NOTEBOOK_NAME: ${{ inputs.notebook_name }}
         run: |
-          rclone copyto "gdrive:_colab_runner/colab_sessions.json" "work/colab_sessions.json" > /dev/null 2>&1 || true
+          SESSION_SLUG="$(python3 -c 'import os,re; s=os.environ.get("SESSION_NAME","colab_t4") or "colab_t4"; print(re.sub(r"[^a-zA-Z0-9_.-]+","_",s).strip("_") or "colab_t4")')"
+          rclone copyto "gdrive:_colab_runner/sessions/${SESSION_SLUG}.json" "work/colab_sessions_${SESSION_SLUG}.json" > /dev/null 2>&1 || true
+          if [ ! -f "work/colab_sessions_${SESSION_SLUG}.json" ] && [ "$SESSION_SLUG" = "colab_t4" ]; then
+            rclone copyto "gdrive:_colab_runner/colab_sessions.json" "work/colab_sessions_${SESSION_SLUG}.json" > /dev/null 2>&1 || true
+          fi
           if [ "$ACTION" = "RUN" ] && [ -n "$DRIVE_FOLDER" ] && [ -n "$NOTEBOOK_NAME" ]; then
             mkdir -p "work/$(dirname "$NOTEBOOK_NAME")"
             rclone copyto "gdrive:${DRIVE_FOLDER}/${NOTEBOOK_NAME}" "work/${NOTEBOOK_NAME}" > work/pull.log 2>&1
@@ -190,6 +199,7 @@ jobs:
           CELL_TIMEOUT: ${{ inputs.timeout }}
           SYNC_SUBFOLDERS: ${{ inputs.sync_subfolders }}
           SYNC_INTERVAL_SEC: ${{ inputs.sync_interval_sec }}
+          SNAPSHOT_INTERVAL_SEC: "120"
           RUN_ID: ${{ inputs.run_id }}
           IDLE_TIMEOUT_MIN: "45"
           NOTIFY_RELAY_URL: ${{ secrets.NOTIFY_RELAY_URL }}
@@ -205,20 +215,28 @@ jobs:
         if: always()
         env:
           ACTION: ${{ inputs.action }}
+          SESSION_NAME: ${{ inputs.session_name }}
           RUN_ID: ${{ inputs.run_id }}
           GH_RUN_ID: ${{ github.run_id }}
         run: |
           TS="$(date -u +%Y%m%dT%H%M%SZ)"
           SAFE_RUN="${RUN_ID:-manual}"
-          if [ -f "work/colab_sessions.json" ]; then
-            rclone copyto "work/colab_sessions.json" "gdrive:_colab_runner/colab_sessions.json" > /dev/null 2>&1 || true
+          SESSION_SLUG="$(python3 -c 'import os,re; s=os.environ.get("SESSION_NAME","colab_t4") or "colab_t4"; print(re.sub(r"[^a-zA-Z0-9_.-]+","_",s).strip("_") or "colab_t4")')"
+          if [ "$ACTION" != "KILL" ] && [ "$ACTION" != "STOP" ] && [ "$ACTION" != "SAVE_AND_KILL" ] && [ "$ACTION" != "KILL_ALL" ]; then
+            if [ -s "work/colab_sessions_${SESSION_SLUG}.json" ] && [ "$(tr -d "[:space:]" < "work/colab_sessions_${SESSION_SLUG}.json")" != "{}" ]; then
+              rclone copyto "work/colab_sessions_${SESSION_SLUG}.json" "gdrive:_colab_runner/sessions/${SESSION_SLUG}.json" > /dev/null 2>&1 || true
+              if [ "$SESSION_SLUG" = "colab_t4" ]; then
+                rclone copyto "work/colab_sessions_${SESSION_SLUG}.json" "gdrive:_colab_runner/colab_sessions.json" > /dev/null 2>&1 || true
+              fi
+            fi
           fi
           if [ -f "work/pull.log" ]; then
             cat work/pull.log >> work/launch.log
           fi
           if [ -f "work/launch.log" ]; then
+            rclone copyto "work/launch.log" "gdrive:_colab_runner/latest_launch_${SESSION_SLUG}.log" > /dev/null 2>&1 || true
             rclone copyto "work/launch.log" "gdrive:_colab_runner/latest_launch.log" > /dev/null 2>&1 || true
-            rclone copyto "work/launch.log" "gdrive:_colab_runner/logs/${TS}_${SAFE_RUN}_${ACTION}_${GH_RUN_ID}.log" > /dev/null 2>&1 || true
+            rclone copyto "work/launch.log" "gdrive:_colab_runner/logs/${TS}_${SESSION_SLUG}_${SAFE_RUN}_${ACTION}_${GH_RUN_ID}.log" > /dev/null 2>&1 || true
           fi
           echo "Logs uploaded privately to Drive."
 
@@ -229,6 +247,8 @@ jobs:
           NOTIFY_RELAY_SECRET: ${{ secrets.NOTIFY_RELAY_SECRET }}
           NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
           ACTION: ${{ inputs.action }}
+          SESSION_NAME: ${{ inputs.session_name }}
+          GPU_TYPE: ${{ inputs.gpu }}
           DRIVE_FOLDER: ${{ inputs.drive_folder }}
           NOTEBOOK_NAME: ${{ inputs.notebook_name }}
           CELLS_SPEC: ${{ inputs.cells }}
@@ -239,48 +259,65 @@ jobs:
           if [ ! -f "work/.notified_in_runner" ] && [ -n "$NOTIFY_RELAY_URL" ] && [ -n "$NOTIFY_RELAY_SECRET" ] && [ -n "$NOTIFY_TO" ]; then
             if [ "$ACTION" = "RUN" ] || [ "$ACTION" = "RELAY" ]; then
               python3 - << 'EOF' > /dev/null 2>&1 || true
-          import datetime, json, os, subprocess, tempfile, urllib.request
+          import datetime, json, os, re, subprocess, tempfile, urllib.request
+
+          def std_status(raw):
+              s = (raw or "").strip().upper()
+              if s in ("RUNNING", "PROGRESS", "STARTED"):
+                  return "RUNNING"
+              if s in ("DONE", "SAVED_AND_KILLED", "COMPLETED", "SUCCESS"):
+                  return "DONE"
+              if s in ("ABORTED", "CANCELLED", "KILLED", "STOPPED"):
+                  return "ABORTED"
+              return "FAILED"
 
           action = os.environ.get("ACTION", "RUN")
+          session_name = os.environ.get("SESSION_NAME", "colab_t4") or "colab_t4"
+          session_slug = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_name).strip("_") or "colab_t4"
+          gpu_type = os.environ.get("GPU_TYPE", "none")
           folder = os.environ.get("DRIVE_FOLDER", "")
           notebook = os.environ.get("NOTEBOOK_NAME", "")
           cells = os.environ.get("CELLS_SPEC", "")
           run_id = os.environ.get("RUN_ID", "")
           outcome = os.environ.get("TASK_OUTCOME", "")
           run_url = os.environ.get("GH_RUN_URL", "")
-          status = "DONE" if outcome == "success" else "FAILED"
+          raw_status = "DONE" if outcome == "success" else "FAILED"
           reason = ""
 
           if folder:
-              tmp = os.path.join(tempfile.gettempdir(), "notify_status.json")
-              res = subprocess.run(
-                  ["rclone", "copyto", f"gdrive:{folder}/logs/run_status.json", tmp],
-                  check=False,
-                  capture_output=True,
-              )
-              if res.returncode == 0 and os.path.exists(tmp):
-                  try:
-                      st = json.load(open(tmp, "r", encoding="utf-8"))
-                      if not run_id or st.get("run_id") == run_id:
-                          drive_state = str(st.get("state", "")).upper()
-                          reason = str(st.get("reason", ""))
-                          if drive_state == "RUNNING" and outcome == "success":
-                              # 5h baton relay handoff still running on next hop; do not notify yet
-                              raise SystemExit(0)
-                          if drive_state in ("DONE", "FAILED", "ABORTED", "VM_LOST", "SAVED_AND_KILLED"):
-                              status = drive_state
-                  except SystemExit:
-                      raise
-                  except Exception:
-                      pass
+              tmp = os.path.join(tempfile.gettempdir(), f"notify_status_{session_slug}.json")
+              for remote in (
+                  f"gdrive:{folder}/logs/run_status_{session_slug}.json",
+                  f"gdrive:{folder}/logs/run_status.json",
+              ):
+                  res = subprocess.run(["rclone", "copyto", remote, tmp], check=False, capture_output=True)
+                  if res.returncode == 0 and os.path.exists(tmp):
+                      try:
+                          st = json.load(open(tmp, "r", encoding="utf-8"))
+                          if not run_id or st.get("run_id") == run_id:
+                              drive_state = str(st.get("state", "")).upper()
+                              reason = str(st.get("reason", ""))
+                              if drive_state == "RUNNING" and outcome == "success":
+                                  raise SystemExit(0)
+                              if drive_state in ("DONE", "FAILED", "ABORTED", "VM_LOST", "SAVED_AND_KILLED"):
+                                  raw_status = drive_state
+                              break
+                      except SystemExit:
+                          raise
+                      except Exception:
+                          continue
 
           now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
           project = (folder or "").strip("/").split("/")[-1] or action
-          subject = f"[COLAB_JOB_EVENT] [{project}] cells={cells} | {status}"
+          final_std = std_status(raw_status)
+          subject = f"[COLAB_JOB_EVENT] [{project}] {final_std}"
           body = "\n".join([
               f"project: {project}",
+              f"session_name: {session_name}",
+              f"gpu: {gpu_type}",
               f"action: {action}",
-              f"status: {status}",
+              f"status: {final_std}",
+              f"raw_status: {raw_status}",
               f"drive_folder: {folder}",
               f"notebook_name: {notebook}",
               f"cells: {cells}",
@@ -330,7 +367,6 @@ jobs:
               method="POST",
           )
           try:
-              # Short timeout: triggers Apps Script doPost() then lets GHA exit so run marks "completed"
               urllib.request.urlopen(req, timeout=3).read()
           except Exception:
               pass
