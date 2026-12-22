@@ -1,54 +1,29 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v3.8.3 — Orphaned [?] Runtime Reaping + Read-Only Session Probe + Deterministic next_cmd Trash + Full Subdir Sync + ABORT_BATCH + 10-Min/Per-Cell PROGRESS + Pure-Python Drive v3 API + 45-Min Warm Idle Loop).
+Universal Attached Colab Runner for GitHub Actions (v4.2.0 — Full Parallel Multi-Session Orchestration + Live Sessions Registry + Targeted Mid-Cell ABORT_BATCH + True SAVE_AND_KILL VM Stop + Hardware-Mismatch Guard + Standardized 4-Status Email Subjects).
 
-Upgrades in v3.8.3 over v3.8.2:
-- Fixes orphaned Colab GPU runtime leak (`Allocation refused (precondition failed)`):
-  - `verify_colab_auth()` now runs `colab sessions` against a temporary read-only copy of `colab_sessions.json` so CLI stale-session pruning never clobbers `CONFIG_PATH` before `KILL`, `SAVE_AND_KILL`, or `probe_session_alive()` runs.
-  - Adds `reap_untracked_colab_runtimes()`, which parses `[?] <runtime_id>` entries from `colab sessions` and stops them directly via `colab stop <runtime_id>` (with `-s` fallback).
-  - Wires orphan reaping into `KILL`, `STOP`, `SAVE_AND_KILL`, and `provision_fresh_session()` (both proactively before `colab new` and as an automatic retry fallback on `Allocation refused` / `precondition failed`).
-- Hardens `next_cmd.json` consumption on Drive:
-  - Adds `DriveClient.trash_all_by_name()` so consumed `next_cmd.json` files (and any older same-name duplicates in `_colab_runner/`) are trashed immediately after being handled.
-
-Upgrades in v3.8.2 over v3.8.1:
-- Fixes `next_cmd.json` silent-ignore bug in both `_check_abort_cmd()` and the `IDLE_WAIT` loop:
-  - Accepts both `"cmd"` and `"action"` keys (normalizing `"RUN_CELLS"` -> `"RUN"`), and both `"notebook_name"` and `"notebook"` keys.
-  - Logs `[NEXT_CMD WARN]` if a command type is unrecognized instead of silently dropping it.
-  - Respects boolean `"reset_kernel": true` in `next_cmd.json` in addition to `RESET:` cell prefix.
-- Fixes `NEXT_CMD` `RUN` subfolder sync:
-  - Previously only synced `max_depth=1` (`*.py`, `requirements.txt`), missing updates in `src/`, `configs/`, `tests/`.
-  - Now syncs the full project directory (matching `sync_all` / `subfolders`, excluding `*_output.ipynb` and `logs/**`) before running the next batch so modified modules in subdirectories hot-reload cleanly.
-
-Upgrades in v3.8.1 over v3.8.0:
-- Adds `cmd: "ABORT_BATCH"` (also accepts `"ABORT"` / `"CANCEL_BATCH"`) via `_colab_runner/next_cmd.json`:
-  - Polled every 20s mid-cell and between every cell in a batch.
-  - Cleanly interrupts an active cell via SIGINT (or halts before the next cell), pushes completed outputs/audit, emits `ABORTED` `[COLAB_JOB_EVENT]`, and keeps the persistent kernel warm (RAM/VRAM preserved) in the 45-min idle loop.
-- Adds `[COLAB_JOB_EVENT] ... | PROGRESS` notifications:
-  - Fired automatically right after every intermediate cell finishes and syncs to Drive, AND every `PROGRESS_NOTIFY_SEC` (default 600s = 10 min) during long-running cells after a fresh heavy Drive sync, so Gemini can inspect outputs and decide whether to continue, debug, or send `ABORT_BATCH`.
-
-Upgrades in v3.8.0 over v3.7.0:
-- Eliminates `rclone` completely from inside the Colab GPU VM (resolves Dec 2026 Colab
-  anti-abuse GPU revocation triggered by `rclone` transfers inside VMs; github.com/googlecolab/google-colab-cli#364).
-- Host (GitHub Actions) still uses `rclone` normally; before launching or relaying, the host
-  refreshes the `[gdrive]` OAuth token from `RCLONE_CONF` and uploads `/tmp/_gdrive_oauth.json`
-  + `/tmp/_gdrive_client.py` (pure Python stdlib Google Drive v3 REST API client) to the VM.
-- `host_bg_loop()` refreshes and re-uploads `/tmp/_gdrive_oauth.json` every 35 minutes so
-  long multi-hour runs never hit OAuth token expiry even without custom client_id/secret.
-
-Upgrades in v3.6.1 over v3.6.0:
-- Transient WebSocket drop resilience in `attach_and_relay()`:
-  - Automatically reconnects up to 5 times (5s backoff) if `colab exec` drops with
-      `RuntimeError: Connection was lost.` before `job_result.json` or handoff, keeping
-      the detached VM worker alive well inside Colab's ~60s grace window.
-- Python 3.13-safe hot-reload for persistent kernels:
-  - Replaces IPython `%autoreload 2` (broken on Colab Python 3.13 due to removed stdlib `imp`)
-      with a stdlib `importlib.reload()` hook that reloads only modified `.py` modules inside
-      the project folder before each cell while keeping all RAM/VRAM tensors & variables intact.
-
-Retains all v3.6.0 / v3.5.2 features:
-- Project-scoped persistent Jupyter kernel (`/tmp/persistent_kernel_<project>.json`) across rows.
-- Explicit `RESET:` prefix in `cells` (e.g. `RESET:1`) for manual kernel resets.
-- Silent public stdout, non-overwriting Drive log archives, 90s-early overlapping 5h baton relay,
-  `cell_timeout_sec = 0` -> unlimited, and live `Colab_Job_Queue!Config` sync.
+Upgrades in v4.2.0 over v4.0.0:
+- Live Sessions Registry for Google Sheet `Sessions` tab:
+  - Writes per-session live metadata to `gdrive:_colab_runner/session_registry/<session_slug>.json`
+    (`session_name`, `gpu`, `high_mem`, `state` = BOOTING/RUNNING/IDLE_WARM/ABORTING/STOPPED/FAILED,
+    `drive_folder`, `notebook_name`, `cells`, `run_id`, `kernel_pid`, `reason`, `run_url`, `last_seen`).
+  - Adds `ACTION=LIST_SESSIONS` (writes `gdrive:_colab_runner/live_colab_backends.json` from read-only
+    merged `colab sessions`) and `ACTION=REAP_ORPHANS` (safely reaps only truly untracked `[?]` runtimes).
+- Parallelism Safety & Zero-Collision Fixes:
+  - Eliminates sibling-kill race on simultaneous boot: normal `provision_fresh_session()` stops ONLY its
+    own `SESSION` and does NOT reap global `[?]` runtimes unless `Allocation refused` occurs (after a 10s
+    re-sync of `sessions/*.json` + `session_registry/*.json`).
+  - Eliminates zombie VM billing on `next_cmd` `SAVE_AND_KILL` and 45-min `IDLE_TIMEOUT`:
+    `attach_and_relay()` now explicitly runs `colab stop -s SESSION`, removes `sessions/<session_slug>.json`,
+    and marks `session_registry/<session_slug>.json` as `STOPPED` whenever the worker exits with `SAVED_AND_KILLED`.
+  - Eliminates `WORKER_BUSY` crash when reusing an `IDLE_WARM` session: distinguishes `BUSY_EXECUTING`
+    vs. `IDLE_WARM` via `/tmp/colab_worker_state.json`, cleanly handing off idle waiters while keeping
+    the persistent Jupyter kernel alive.
+  - Eliminates same-project plot/output clobbering across parallel workers: plots upload to per-session
+    `logs/plots_<session_slug>/` (plus non-destructive copy to `logs/plots/`); `push_heavy_outputs()`
+    excludes `logs/**` and `*_output*.ipynb`; per-session `<stem>_output_<session_slug>.ipynb` is also saved.
+  - Embeds exact `run_url` in `run_status_<session_slug>.json` and `session_registry/<session_slug>.json`
+    so `Code.gs` never mis-matches concurrent GitHub Actions runs by timestamp.
+- Standardized 4-status email subjects (`RUNNING`, `DONE`, `ABORTED`, `FAILED`) — zero dynamic cell/row numbers.
 """
 
 import configparser
@@ -66,14 +41,16 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-CONFIG_PATH = os.path.abspath("work/colab_sessions.json")
-LAUNCH_LOG_PATH = os.path.abspath("work/launch.log")
 ACTION = os.environ.get("ACTION", "RUN").strip().upper()
 SESSION = os.environ.get("SESSION_NAME", "colab_t4").strip() or "colab_t4"
+SESSION_SLUG = re.sub(r"[^a-zA-Z0-9_.-]+", "_", SESSION).strip("_") or "colab_t4"
+CONFIG_PATH = os.path.abspath(f"work/colab_sessions_{SESSION_SLUG}.json")
+LAUNCH_LOG_PATH = os.path.abspath("work/launch.log")
+
 DRIVE_FOLDER = os.environ.get("DRIVE_FOLDER", "").strip()
 NOTEBOOK_NAME = os.environ.get("NOTEBOOK_NAME", "").strip()
 CELLS_SPEC = os.environ.get("CELLS_SPEC", "all").strip() or "all"
-GPU_TYPE = os.environ.get("GPU_TYPE", "T4").strip() or "T4"
+GPU_TYPE_RAW = os.environ.get("GPU_TYPE", "none").strip() or "none"
 HIGH_MEM = os.environ.get("HIGH_MEM", "false").strip().lower() == "true"
 RCLONE_CONF_PATH = os.environ["RCLONE_CONF_PATH"]
 SYNC_SUBFOLDERS_RAW = os.environ.get("SYNC_SUBFOLDERS", "ALL").strip() or "ALL"
@@ -84,14 +61,37 @@ BOOT_TS = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"
 GH_TOKEN = os.environ.get("GH_TOKEN", "").strip()
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "").strip()
 GITHUB_RUN_ID = os.environ.get("GITHUB_RUN_ID", "").strip() or "local"
+GITHUB_RUN_URL = (
+    f"https://github.com/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}"
+    if (GITHUB_REPOSITORY and GITHUB_RUN_ID != "local")
+    else ""
+)
 WORKFLOW_FILE = os.environ.get("WORKFLOW_FILE", "run_colab_drive.yml").strip() or "run_colab_drive.yml"
+
+ALLOWED_GPUS = {"T4", "G4", "A100", "H100"}
+
+
+def normalize_gpu_type(raw: str) -> str:
+    val = (raw or "").strip().upper()
+    if val in ("", "NONE", "CPU", "NO", "FALSE"):
+        return "NONE"
+    if val.startswith("TPU") or val in ("V5E1", "V6E1"):
+        raise ValueError(f"TPU runtimes are disabled by policy (got gpu={raw!r}). Use CPU/none or a GPU.")
+    if val == "L4":
+        raise ValueError("L4 GPUs are disabled by policy (200 CU/month budget). Use CPU/none or T4/G4/A100/H100.")
+    if val not in ALLOWED_GPUS:
+        raise ValueError(f"Unsupported gpu={raw!r}. Allowed: CPU/none or {sorted(ALLOWED_GPUS)}.")
+    return val
+
+
+GPU_TYPE = normalize_gpu_type(GPU_TYPE_RAW)
 
 # Defaults (overridden at startup by Colab_Job_Queue!Config if available)
 CELL_TIMEOUT = int(os.environ.get("CELL_TIMEOUT", "86400") or "86400")
 ATTACHED_TIMEOUT = int(os.environ.get("ATTACHED_TIMEOUT", "21000") or "21000")
 RELAY_HANDOFF_SEC = int(os.environ.get("RELAY_HANDOFF_SEC", "18000") or "18000")
 SYNC_INTERVAL_SEC = int(os.environ.get("SYNC_INTERVAL_SEC", "300") or "300")
-SNAPSHOT_INTERVAL_SEC = int(os.environ.get("SNAPSHOT_INTERVAL_SEC", "300") or "300")
+SNAPSHOT_INTERVAL_SEC = int(os.environ.get("SNAPSHOT_INTERVAL_SEC", "120") or "120")
 PROBE_TIMEOUT_SEC = int(os.environ.get("PROBE_TIMEOUT_SEC", "30") or "30")
 SURVIVAL_INTERVALS_RAW = os.environ.get("SURVIVAL_INTERVALS_MIN", "0.5,1,2,3,4").strip() or "0.5,1,2,3,4"
 IDLE_TIMEOUT_MIN = int(os.environ.get("IDLE_TIMEOUT_MIN", "45") or "45")
@@ -101,6 +101,18 @@ NOTIFY_RELAY_URL = os.environ.get("NOTIFY_RELAY_URL", "").strip()
 NOTIFY_RELAY_SECRET = os.environ.get("NOTIFY_RELAY_SECRET", "").strip()
 NOTIFY_TO = os.environ.get("NOTIFY_TO", "").strip()
 NOTIFIED_MARKER = os.path.abspath("work/.notified_in_runner")
+
+
+def standardize_email_status(raw_status: str) -> str:
+    """Collapse all internal states into 4 fixed subject labels: RUNNING, DONE, ABORTED, FAILED."""
+    s = (raw_status or "").strip().upper()
+    if s in ("RUNNING", "PROGRESS", "STARTED"):
+        return "RUNNING"
+    if s in ("DONE", "SAVED_AND_KILLED", "COMPLETED", "SUCCESS"):
+        return "DONE"
+    if s in ("ABORTED", "CANCELLED", "KILLED", "STOPPED"):
+        return "ABORTED"
+    return "FAILED"
 
 
 def _parse_config_tab_from_xlsx(xlsx_path: str) -> dict[str, str]:
@@ -215,6 +227,7 @@ def load_sheet_config():
 
     print(
         f"[CONFIG] Loaded from {QUEUE_SHEET_NAME}!Config -> "
+        f"session={SESSION}, gpu={GPU_TYPE}, high_mem={HIGH_MEM}, "
         f"attached_timeout_sec={ATTACHED_TIMEOUT}, relay_handoff_sec={RELAY_HANDOFF_SEC}, "
         f"cell_timeout_sec={CELL_TIMEOUT}, snapshot_interval_sec={SNAPSHOT_INTERVAL_SEC}, "
         f"sync_interval_sec={SYNC_INTERVAL_SEC}, probe_timeout_sec={PROBE_TIMEOUT_SEC}, idle_timeout_min={IDLE_TIMEOUT_MIN}",
@@ -239,17 +252,104 @@ def run_colab(*args, check=True, capture=False):
     return res
 
 
-def run_colab_sessions_readonly():
-    """Run `colab sessions` against a temp copy so CLI pruning never wipes CONFIG_PATH."""
+def get_session_hardware_info() -> tuple[str, str, str]:
+    """Return (variant, accelerator, endpoint) from local CONFIG_PATH for SESSION."""
+    if not os.path.exists(CONFIG_PATH):
+        return ("", "", "")
+    try:
+        data = json.load(open(CONFIG_PATH, "r", encoding="utf-8"))
+        entry = data.get(SESSION, {}) if isinstance(data, dict) else {}
+        return (
+            str(entry.get("variant", "")).strip().upper(),
+            str(entry.get("accelerator", "")).strip().upper(),
+            str(entry.get("endpoint", "")).strip(),
+        )
+    except Exception:
+        return ("", "", "")
+
+
+def push_session_registry(
+    state: str,
+    reason: str = "",
+    *,
+    drive_folder: str | None = None,
+    notebook_name: str | None = None,
+    cells: str | None = None,
+    run_id: str | None = None,
+    kernel_pid: int | None = None,
+    idle_since: str = "",
+):
+    """Update per-session registry file on Drive for the Sheet `Sessions` tab."""
+    variant, acc, endpoint = get_session_hardware_info()
+    hw_label = "CPU" if GPU_TYPE == "NONE" else GPU_TYPE
+    if variant == "GPU" and acc:
+        hw_label = acc
+    payload = {
+        "session_name": SESSION,
+        "session_slug": SESSION_SLUG,
+        "gpu": "none" if GPU_TYPE == "NONE" else GPU_TYPE,
+        "hardware": hw_label,
+        "high_mem": HIGH_MEM,
+        "state": state,
+        "drive_folder": DRIVE_FOLDER if drive_folder is None else drive_folder,
+        "notebook_name": NOTEBOOK_NAME if notebook_name is None else notebook_name,
+        "cells": CELLS_SPEC if cells is None else cells,
+        "run_id": RUN_ID if run_id is None else run_id,
+        "kernel_pid": kernel_pid,
+        "reason": (reason or "")[:500],
+        "run_url": GITHUB_RUN_URL,
+        "endpoint": endpoint,
+        "idle_since": idle_since,
+        "last_seen": utc_now(),
+    }
+    tmp = os.path.join(tempfile.gettempdir(), f"reg_{SESSION_SLUG}.json")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    subprocess.run(
+        ["rclone", "copyto", tmp, f"gdrive:_colab_runner/session_registry/{SESSION_SLUG}.json"],
+        check=False,
+    )
+
+
+def _build_merged_sessions_dict() -> dict:
+    """Merge all active per-session configs from Drive + local CONFIG_PATH so sibling workers are never reaped."""
+    merged = {}
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(
+            ["rclone", "copy", "gdrive:_colab_runner/sessions", td, "--include", "*.json"],
+            check=False,
+            capture_output=True,
+        )
+        for fn in sorted(os.listdir(td)):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                data = json.load(open(os.path.join(td, fn), "r", encoding="utf-8"))
+                if isinstance(data, dict):
+                    merged.update(data)
+            except Exception:
+                pass
+    if os.path.exists(CONFIG_PATH):
+        try:
+            local_data = json.load(open(CONFIG_PATH, "r", encoding="utf-8"))
+            if isinstance(local_data, dict):
+                merged.update(local_data)
+        except Exception:
+            pass
+    return merged
+
+
+def run_colab_sessions_readonly(include_all_workers: bool = True):
+    """Run `colab sessions` against a temp merged copy so CLI pruning never wipes CONFIG_PATH or sibling workers."""
     with tempfile.TemporaryDirectory() as td:
         tmp_cfg = os.path.join(td, "colab_sessions.json")
-        if os.path.exists(CONFIG_PATH):
-            shutil.copy2(CONFIG_PATH, tmp_cfg)
-        else:
-            with open(tmp_cfg, "w", encoding="utf-8") as f:
-                f.write("{}")
+        data = _build_merged_sessions_dict() if include_all_workers else (
+            json.load(open(CONFIG_PATH, "r", encoding="utf-8")) if os.path.exists(CONFIG_PATH) else {}
+        )
+        with open(tmp_cfg, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
         cmd = ["colab", "--config", tmp_cfg, "--auth=adc", "sessions"]
-        print(f"\n>>> {' '.join(cmd)} (read-only snapshot)", flush=True)
+        print(f"\n>>> {' '.join(cmd)} (read-only merged snapshot, tracked={list(data.keys())})", flush=True)
         res = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if res.stdout:
             print(res.stdout.strip(), flush=True)
@@ -258,16 +358,66 @@ def run_colab_sessions_readonly():
         return res
 
 
-def reap_untracked_colab_runtimes() -> int:
-    """Detect and terminate orphaned remote Colab runtimes listed as `[?] <id>`."""
-    res = run_colab_sessions_readonly()
+def publish_live_colab_backends() -> dict:
+    """Snapshot live Colab backend runtimes (tracked + untracked `[?]`) to Drive for the Sheet `Sessions` tab."""
+    res = run_colab_sessions_readonly(include_all_workers=True)
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    tracked = _build_merged_sessions_dict()
+    orphans = re.findall(r"^\s*\[\?\]\s+(\S+)", combined, flags=re.MULTILINE)
+    payload = {
+        "updated_at": utc_now(),
+        "tracked_sessions": sorted(tracked.keys()),
+        "untracked_orphans": orphans,
+        "raw_output": combined.strip()[-4000:],
+    }
+    tmp = os.path.join(tempfile.gettempdir(), "live_colab_backends.json")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    subprocess.run(
+        ["rclone", "copyto", tmp, "gdrive:_colab_runner/live_colab_backends.json"],
+        check=False,
+    )
+    return payload
+
+
+def _has_recently_booting_sibling() -> bool:
+    """Check if another session is mid-boot (<60s old) to avoid reaping a sibling before its config uploads."""
+    now_ts = time.time()
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(
+            ["rclone", "copy", "gdrive:_colab_runner/session_registry", td, "--include", "*.json"],
+            check=False,
+            capture_output=True,
+        )
+        for fn in os.listdir(td):
+            if not fn.endswith(".json") or fn == f"{SESSION_SLUG}.json":
+                continue
+            try:
+                rec = json.load(open(os.path.join(td, fn), "r", encoding="utf-8"))
+                if str(rec.get("state", "")).upper() == "BOOTING":
+                    ts = rec.get("last_seen", "")
+                    if ts:
+                        dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        if (now_ts - dt.timestamp()) < 60:
+                            return True
+            except Exception:
+                pass
+    return False
+
+
+def reap_untracked_colab_runtimes(force: bool = False) -> int:
+    """Detect and terminate ONLY truly orphaned remote Colab runtimes listed as `[?] <id>`."""
+    if not force and _has_recently_booting_sibling():
+        print("[REAP] Skipping orphan reap because a sibling session is currently BOOTING.", flush=True)
+        return 0
+    res = run_colab_sessions_readonly(include_all_workers=True)
     combined = (res.stdout or "") + "\n" + (res.stderr or "")
     orphans = re.findall(r"^\s*\[\?\]\s+(\S+)", combined, flags=re.MULTILINE)
     if not orphans:
         return 0
     stopped = 0
     for runtime_id in orphans:
-        print(f"[REAP] Stopping untracked remote runtime: {runtime_id}", flush=True)
+        print(f"[REAP] Stopping untracked orphan runtime: {runtime_id}", flush=True)
         r = run_colab("stop", runtime_id, check=False, capture=True)
         if r.returncode != 0:
             r = run_colab("stop", "-s", runtime_id, check=False, capture=True)
@@ -280,12 +430,9 @@ def reap_untracked_colab_runtimes() -> int:
 
 
 def provision_fresh_session(new_args: list[str]) -> None:
-    """Stop local + untracked runtimes and allocate a fresh Colab VM, retrying once on precondition failure."""
+    """Stop ONLY this session and allocate a fresh Colab VM. Only reaps `[?]` orphans if allocation is refused."""
+    push_session_registry("BOOTING", f"Provisioning fresh {'CPU' if GPU_TYPE == 'NONE' else GPU_TYPE} runtime")
     run_colab("stop", "-s", SESSION, check=False, capture=True)
-    reaped = reap_untracked_colab_runtimes()
-    if reaped > 0:
-        print(f"[REAP] Cleared {reaped} untracked runtime(s); waiting 6s before provisioning...", flush=True)
-        time.sleep(6)
 
     res = run_colab(*new_args, check=False, capture=True)
     if res.returncode == 0:
@@ -293,22 +440,80 @@ def provision_fresh_session(new_args: list[str]) -> None:
 
     combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
     if "allocation refused" in combined or "precondition failed" in combined:
-        print("[REAP] Allocation refused (precondition failed) — re-checking for untracked runtimes and retrying once...", flush=True)
-        reap_untracked_colab_runtimes()
-        time.sleep(8)
+        print("[REAP] Allocation refused (precondition failed) — waiting 10s for sibling configs, then reaping true orphans...", flush=True)
+        time.sleep(10)
+        reap_untracked_colab_runtimes(force=False)
+        time.sleep(6)
         run_colab(*new_args, check=True, capture=True)
         return
 
     raise RuntimeError(f"Command failed (exit {res.returncode}): colab {' '.join(new_args)}")
 
 
+def session_matches_requested_hardware() -> bool:
+    """Check whether the warm session's allocated hardware matches requested GPU_TYPE (CPU vs GPU)."""
+    variant, acc, _ = get_session_hardware_info()
+    if GPU_TYPE == "NONE":
+        if variant in ("GPU", "TPU") or (acc and acc not in ("NONE", "CPU")):
+            print(
+                f"[HW MISMATCH] Session '{SESSION}' is {variant}/{acc} but requested CPU (gpu=none) -> will replace.",
+                flush=True,
+            )
+            return False
+        return True
+    if variant != "GPU" or acc != GPU_TYPE:
+        print(
+            f"[HW MISMATCH] Session '{SESSION}' is {variant or 'CPU'}/{acc or 'NONE'} "
+            f"but requested GPU={GPU_TYPE} -> will replace.",
+            flush=True,
+        )
+        return False
+    return True
+
+
+def remove_session_config_from_drive():
+    subprocess.run(
+        ["rclone", "deletefile", f"gdrive:_colab_runner/sessions/{SESSION_SLUG}.json"],
+        check=False,
+        capture_output=True,
+    )
+    if os.path.exists(CONFIG_PATH):
+        try:
+            os.remove(CONFIG_PATH)
+        except Exception:
+            pass
+    if SESSION == "colab_t4":
+        empty_tmp = os.path.join(tempfile.gettempdir(), "empty_colab_sessions.json")
+        try:
+            with open(empty_tmp, "w", encoding="utf-8") as ef:
+                ef.write("{}")
+            subprocess.run(
+                ["rclone", "copyto", empty_tmp, "gdrive:_colab_runner/colab_sessions.json"],
+                check=False,
+                capture_output=True,
+            )
+        except Exception:
+            pass
+
+
+def stop_and_deregister_session(reason: str = "Stopped cleanly"):
+    run_colab("stop", "-s", SESSION, check=False, capture=True)
+    remove_session_config_from_drive()
+    push_session_registry("STOPPED", reason)
+    publish_live_colab_backends()
+
+
 def push_launch_log_now():
     if os.path.exists(LAUNCH_LOG_PATH):
+        subprocess.run(
+            ["rclone", "copyto", LAUNCH_LOG_PATH, f"gdrive:_colab_runner/latest_launch_{SESSION_SLUG}.log"],
+            check=False,
+        )
         subprocess.run(
             ["rclone", "copyto", LAUNCH_LOG_PATH, "gdrive:_colab_runner/latest_launch.log"],
             check=False,
         )
-        archive_name = f"{BOOT_TS}_{RUN_ID}_{ACTION}_{GITHUB_RUN_ID}.log"
+        archive_name = f"{BOOT_TS}_{SESSION_SLUG}_{RUN_ID}_{ACTION}_{GITHUB_RUN_ID}.log"
         subprocess.run(
             ["rclone", "copyto", LAUNCH_LOG_PATH, f"gdrive:_colab_runner/logs/{archive_name}"],
             check=False,
@@ -316,19 +521,27 @@ def push_launch_log_now():
 
 
 def push_host_status(state: str, reason: str = ""):
+    push_session_registry(state, reason)
     if not DRIVE_FOLDER:
         return
     payload = {
         "run_id": RUN_ID,
+        "session_name": SESSION,
+        "gpu": "none" if GPU_TYPE == "NONE" else GPU_TYPE,
         "drive_folder": DRIVE_FOLDER,
         "notebook": NOTEBOOK_NAME,
         "state": state,
         "reason": reason[:500],
+        "run_url": GITHUB_RUN_URL,
         "last_seen": utc_now(),
     }
-    tmp = os.path.join(tempfile.gettempdir(), f"status_{RUN_ID}.json")
+    tmp = os.path.join(tempfile.gettempdir(), f"status_{SESSION_SLUG}_{RUN_ID}.json")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
+    subprocess.run(
+        ["rclone", "copyto", tmp, f"gdrive:{DRIVE_FOLDER}/logs/run_status_{SESSION_SLUG}.json"],
+        check=False,
+    )
     subprocess.run(
         ["rclone", "copyto", tmp, f"gdrive:{DRIVE_FOLDER}/logs/run_status.json"],
         check=False,
@@ -338,37 +551,40 @@ def push_host_status(state: str, reason: str = ""):
 def read_drive_run_status() -> dict:
     if not DRIVE_FOLDER:
         return {}
-    tmp = os.path.join(tempfile.gettempdir(), f"status_read_{RUN_ID}.json")
-    res = subprocess.run(
-        ["rclone", "copyto", f"gdrive:{DRIVE_FOLDER}/logs/run_status.json", tmp],
-        check=False,
-        capture_output=True,
-    )
-    if res.returncode != 0 or not os.path.exists(tmp):
-        return {}
-    try:
-        with open(tmp, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    tmp = os.path.join(tempfile.gettempdir(), f"status_read_{SESSION_SLUG}_{RUN_ID}.json")
+    for remote in (
+        f"gdrive:{DRIVE_FOLDER}/logs/run_status_{SESSION_SLUG}.json",
+        f"gdrive:{DRIVE_FOLDER}/logs/run_status.json",
+    ):
+        res = subprocess.run(["rclone", "copyto", remote, tmp], check=False, capture_output=True)
+        if res.returncode == 0 and os.path.exists(tmp):
+            try:
+                with open(tmp, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                continue
+    return {}
 
 
 def send_job_event_email(status: str, folder: str, notebook: str, cells: str, run_id: str, reason: str = ""):
     if not (NOTIFY_RELAY_URL and NOTIFY_RELAY_SECRET and NOTIFY_TO):
         return False
-    run_url = f"https://github.com/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}" if GITHUB_REPOSITORY else ""
     now_iso = utc_now()
     project = (folder or "").strip("/").split("/")[-1] or ACTION
-    subject = f"[COLAB_JOB_EVENT] [{project}] cells={cells} | {status}"
+    std_status = standardize_email_status(status)
+    subject = f"[COLAB_JOB_EVENT] [{project}] {std_status}"
     body = "\n".join([
         f"project: {project}",
+        f"session_name: {SESSION}",
+        f"gpu: {'none' if GPU_TYPE == 'NONE' else GPU_TYPE}",
         f"action: {ACTION}",
-        f"status: {status}",
+        f"status: {std_status}",
+        f"raw_status: {status}",
         f"drive_folder: {folder}",
         f"notebook_name: {notebook}",
         f"cells: {cells}",
         f"run_id: {run_id}",
-        f"run_url: {run_url}",
+        f"run_url: {GITHUB_RUN_URL}",
         f"reason: {reason}",
         f"updated_at: {now_iso}",
     ])
@@ -387,8 +603,8 @@ def send_job_event_email(status: str, folder: str, notebook: str, cells: str, ru
     try:
         urllib.request.urlopen(req, timeout=20).read()
         with open(NOTIFIED_MARKER, "w", encoding="utf-8") as mf:
-            mf.write(f"{run_id}:{status}:{now_iso}\n")
-        print(f"[NOTIFY] Sent [COLAB_JOB_EVENT] project={project} status={status} cells={cells} run_id={run_id}", flush=True)
+            mf.write(f"{run_id}:{std_status}:{now_iso}\n")
+        print(f"[NOTIFY] Sent {subject} (session={SESSION}, run_id={run_id})", flush=True)
         return True
     except Exception as e:
         print(f"[NOTIFY WARN] Failed to send email: {e}", flush=True)
@@ -396,19 +612,19 @@ def send_job_event_email(status: str, folder: str, notebook: str, cells: str, ru
 
 
 def write_relay_state(payload: dict):
-    tmp = os.path.join(tempfile.gettempdir(), "relay_state.json")
+    tmp = os.path.join(tempfile.gettempdir(), f"relay_state_{SESSION_SLUG}.json")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
     subprocess.run(
-        ["rclone", "copyto", tmp, "gdrive:_colab_runner/relay_state.json"],
+        ["rclone", "copyto", tmp, f"gdrive:_colab_runner/relay_state_{SESSION_SLUG}.json"],
         check=False,
     )
 
 
 def read_relay_state() -> dict:
-    tmp = os.path.join(tempfile.gettempdir(), "relay_state_read.json")
+    tmp = os.path.join(tempfile.gettempdir(), f"relay_state_read_{SESSION_SLUG}.json")
     res = subprocess.run(
-        ["rclone", "copyto", "gdrive:_colab_runner/relay_state.json", tmp],
+        ["rclone", "copyto", f"gdrive:_colab_runner/relay_state_{SESSION_SLUG}.json", tmp],
         check=False,
         capture_output=True,
     )
@@ -434,7 +650,7 @@ def dispatch_relay_action(hop: int, relay_token: str) -> bool:
             "drive_folder": DRIVE_FOLDER,
             "notebook_name": NOTEBOOK_NAME,
             "cells": f"HOP:{hop}:{relay_token}",
-            "gpu": GPU_TYPE,
+            "gpu": "none" if GPU_TYPE == "NONE" else GPU_TYPE,
             "high_mem": "true" if HIGH_MEM else "false",
             "timeout": str(CELL_TIMEOUT),
             "sync_subfolders": SYNC_SUBFOLDERS_RAW,
@@ -456,7 +672,7 @@ def dispatch_relay_action(hop: int, relay_token: str) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=25) as resp:
             ok = resp.status == 204
-            print(f"[RELAY] Dispatched HOP {hop} (HTTP {resp.status})", flush=True)
+            print(f"[RELAY] Dispatched HOP {hop} for session={SESSION} (HTTP {resp.status})", flush=True)
             return ok
     except Exception as e:
         print(f"[RELAY ERROR] Dispatch failed: {e}", flush=True)
@@ -464,7 +680,7 @@ def dispatch_relay_action(hop: int, relay_token: str) -> bool:
 
 
 def verify_colab_auth():
-    res = run_colab_sessions_readonly()
+    res = run_colab_sessions_readonly(include_all_workers=True)
     combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
     if res.returncode != 0 and any(k in combined for k in ("invalid_grant", "refresherror", "401", "unauthorized", "credentials")):
         raise RuntimeError("[AUTH ERROR] COLAB_ADC_JSON is invalid or expired.")
@@ -473,9 +689,14 @@ def verify_colab_auth():
 def persist_sessions_now():
     if os.path.exists(CONFIG_PATH):
         subprocess.run(
-            ["rclone", "copyto", CONFIG_PATH, "gdrive:_colab_runner/colab_sessions.json"],
+            ["rclone", "copyto", CONFIG_PATH, f"gdrive:_colab_runner/sessions/{SESSION_SLUG}.json"],
             check=False,
         )
+        if SESSION == "colab_t4":
+            subprocess.run(
+                ["rclone", "copyto", CONFIG_PATH, "gdrive:_colab_runner/colab_sessions.json"],
+                check=False,
+            )
 
 
 def probe_session_alive() -> bool:
@@ -568,7 +789,6 @@ GDRIVE_CLIENT_LOCAL = os.path.abspath("work/_gdrive_client.py")
 
 
 def extract_gdrive_oauth_from_rclone_conf(conf_path: str = RCLONE_CONF_PATH, refresh_via_rclone: bool = True) -> dict:
-    # Refresh (via host rclone) and extract [gdrive] OAuth credentials from rclone.conf.
     if refresh_via_rclone and os.path.exists(conf_path):
         try:
             subprocess.run(
@@ -609,7 +829,6 @@ def extract_gdrive_oauth_from_rclone_conf(conf_path: str = RCLONE_CONF_PATH, ref
 
 
 def build_gdrive_client_script() -> str:
-    # Return a self-contained pure-Python stdlib Google Drive v3 REST API client for the VM.
     return r'''import concurrent.futures
 import datetime
 import fnmatch
@@ -626,7 +845,7 @@ DRIVE_API = "https://www.googleapis.com/drive/v3"
 UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 FOLDER_MIME = "application/vnd.google-apps.folder"
-CHUNK_SIZE = 8 * 1024 * 1024  # 8 MB resumable upload/download chunks
+CHUNK_SIZE = 8 * 1024 * 1024
 
 
 def _parse_rfc3339(ts: str) -> float:
@@ -672,12 +891,12 @@ def _matches_any(rel_posix: str, patterns) -> bool:
 
 
 class DriveClient:
-    # Pure-Python stdlib Google Drive v3 client.
-
     def __init__(self, oauth_path: str = "/tmp/_gdrive_oauth.json"):
         self.oauth_path = oauth_path
         self._lock = threading.Lock()
         self._folder_cache: dict[str, str] = {}
+        self._upload_lock = threading.Lock()
+        self._uploaded_files: list[str] = []
         self._oauth_mtime = 0.0
         self._creds: dict = {}
         self._load_creds(force=True)
@@ -827,7 +1046,6 @@ class DriveClient:
         return files[0] if files else None
 
     def trash_all_by_name(self, remote_path: str) -> int:
-        """Trash all non-trashed files matching remote_path (prevents stale duplicate shadowing)."""
         norm = "/".join(p for p in remote_path.strip("/").split("/") if p)
         if "/" in norm:
             parent_rel, fname = norm.rsplit("/", 1)
@@ -973,6 +1191,25 @@ class DriveClient:
                 offset = end + 1
         return existing_id or ""
 
+    def reset_upload_tracker(self) -> None:
+        with self._upload_lock:
+            self._uploaded_files = []
+
+    def _record_upload(self, remote_path: str) -> None:
+        norm = "/".join(p for p in (remote_path or "").strip("/").split("/") if p)
+        if not norm or norm.startswith("_colab_runner/"):
+            return
+        with self._upload_lock:
+            if norm not in self._uploaded_files:
+                self._uploaded_files.append(norm)
+
+    def get_uploaded_files(self, limit: int = 30) -> list[str]:
+        with self._upload_lock:
+            files = list(self._uploaded_files)
+        if len(files) > limit:
+            return files[:limit] + [f"... (+{len(files) - limit} more)"]
+        return files
+
     def copyto_upload(self, local_path: str, remote_path: str) -> bool:
         if not os.path.exists(local_path):
             return False
@@ -984,6 +1221,7 @@ class DriveClient:
         parent_id = self.resolve_folder(parent_rel, create=True)
         existing = self._find_child(parent_id, fname, is_folder=False)
         self._upload_file_to_parent(local_path, parent_id, fname, existing_id=(existing["id"] if existing else None))
+        self._record_upload(norm)
         return True
 
     def _download_file_by_id(self, file_id: str, local_path: str, remote_mtime: float = 0.0) -> bool:
@@ -1135,19 +1373,21 @@ class DriveClient:
                     lsize = os.path.getsize(lpath)
                     if rmt >= lmt - 2.0 and rsize == lsize:
                         continue
-                tasks.append((lpath, parent_id, fn, (ex_item["id"] if ex_item else None)))
+                rpath_full = f"{r_dir}/{fn}" if r_dir else fn
+                tasks.append((lpath, parent_id, fn, (ex_item["id"] if ex_item else None), rpath_full))
 
         if not tasks:
             return 0
         done = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            futs = [
-                ex.submit(self._upload_file_to_parent, lpath, pid, fn, eid)
-                for lpath, pid, fn, eid in tasks
-            ]
-            for fut in concurrent.futures.as_completed(futs):
+            fut_map = {
+                ex.submit(self._upload_file_to_parent, lpath, pid, fn, eid): rpath_full
+                for lpath, pid, fn, eid, rpath_full in tasks
+            }
+            for fut in concurrent.futures.as_completed(fut_map):
                 try:
                     fut.result()
+                    self._record_upload(fut_map[fut])
                     done += 1
                 except Exception:
                     pass
@@ -1172,7 +1412,6 @@ class DriveClient:
 
 
 def upload_gdrive_oauth_to_vm(include_client: bool = False) -> None:
-    # Refresh [gdrive] OAuth token on host and upload to VM (zero rclone inside VM).
     os.makedirs(os.path.dirname(GDRIVE_OAUTH_LOCAL), exist_ok=True)
     creds = extract_gdrive_oauth_from_rclone_conf(RCLONE_CONF_PATH, refresh_via_rclone=True)
     with open(GDRIVE_OAUTH_LOCAL, "w", encoding="utf-8") as f:
@@ -1191,7 +1430,7 @@ def upload_gdrive_oauth_to_vm(include_client: bool = False) -> None:
 def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for_ack: str = ""):
     stop_evt = threading.Event()
     handoff_triggered = {"done": False, "token": ""}
-    lead_sec = 90  # Dispatch next hop 90s early so it boots & overlaps BEFORE we drop
+    lead_sec = 90
     shift_start = time.time()
 
     def host_bg_loop():
@@ -1215,6 +1454,7 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
                 handoff_triggered["token"] = tok
                 write_relay_state({
                     "run_id": RUN_ID,
+                    "session_name": SESSION,
                     "hop": hop + 1,
                     "relay_token": tok,
                     "state": "DISPATCHING",
@@ -1251,6 +1491,7 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
                 ack_posted = True
                 write_relay_state({
                     "run_id": run_id_for_ack or RUN_ID,
+                    "session_name": SESSION,
                     "hop": hop,
                     "relay_token": ack_token,
                     "state": "ACKED",
@@ -1285,12 +1526,12 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
 
         if attempt < max_reconnects:
             drive_st = read_drive_run_status()
-            if drive_st.get("run_id") == RUN_ID and str(drive_st.get("state", "")).upper() in ("DONE", "FAILED"):
+            if drive_st.get("run_id") == RUN_ID and str(drive_st.get("state", "")).upper() in ("DONE", "FAILED", "ABORTED", "SAVED_AND_KILLED"):
                 job_result = {
                     "state": str(drive_st.get("state", "FAILED")).upper(),
                     "reason": str(drive_st.get("reason", "")),
                 }
-                print(f"[WATCH RECOVERED] Drive run_status.json already terminal ({job_result['state']}); skipping further reconnects.", flush=True)
+                print(f"[WATCH RECOVERED] Drive status already terminal ({job_result['state']}); skipping further reconnects.", flush=True)
                 break
             print(
                 f"[WATCH RECONNECT] WebSocket dropped (rc={rc}) before job_result.json; "
@@ -1308,8 +1549,12 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
         state = str(job_result.get("state", "FAILED")).upper()
         reason = str(job_result.get("reason", ""))
         print(f"[FINAL] Worker completed: state={state} reason={reason}", flush=True)
+        # CRITICAL FIX: Actually stop & release the Colab VM on SAVED_AND_KILLED / idle timeout!
+        if state == "SAVED_AND_KILLED":
+            print(f"[TEARDOWN] Releasing Colab VM for session '{SESSION}' ({reason})...", flush=True)
+            stop_and_deregister_session(reason or "Saved and killed")
         push_launch_log_now()
-        if state not in ("DONE", "SAVED_AND_KILLED"):
+        if state not in ("DONE", "SAVED_AND_KILLED", "ABORTED"):
             push_host_status("FAILED", reason or "Worker failed")
             sys.exit(1)
         return
@@ -1329,21 +1574,24 @@ def attach_and_relay(hop: int, handoff_sec: int, ack_token: str = "", run_id_for
         return
 
     if rc != 0:
-        # Before declaring failure, verify if VM already completed & pushed DONE to Drive
         drive_st = read_drive_run_status()
         if drive_st.get("run_id") == RUN_ID:
             d_state = str(drive_st.get("state", "")).upper()
             d_reason = str(drive_st.get("reason", ""))
-            if d_state == "DONE":
+            if d_state == "SAVED_AND_KILLED":
+                stop_and_deregister_session(d_reason or "Saved and killed")
+                push_launch_log_now()
+                return
+            if d_state in ("DONE", "ABORTED"):
                 print(
-                    f"[FINAL RECOVERED] Watch socket dropped (rc={rc}), but Drive run_status.json "
-                    f"confirms run_id={RUN_ID} completed DONE. Exiting cleanly.",
+                    f"[FINAL RECOVERED] Watch socket dropped (rc={rc}), but Drive status confirms "
+                    f"run_id={RUN_ID} completed {d_state}. Exiting cleanly.",
                     flush=True,
                 )
                 push_launch_log_now()
                 return
             if d_state == "FAILED":
-                print(f"[FINAL] Drive run_status.json confirms FAILED: {d_reason}", flush=True)
+                print(f"[FINAL] Drive status confirms FAILED: {d_reason}", flush=True)
                 push_launch_log_now()
                 sys.exit(1)
         reason = f"Attached watch exited abnormally (rc={rc}) after {max_reconnects} reconnect attempts"
@@ -1416,13 +1664,23 @@ def build_vm_exec_script(selected_cells: list[int], is_fresh_vm: bool, reset_ker
     subfolders = [] if sync_all else [s.strip() for s in SYNC_SUBFOLDERS_RAW.split(",") if s.strip()]
     push_subs = [s for s in subfolders if s != "data"]
     nb_timeout = None if CELL_TIMEOUT == 0 else CELL_TIMEOUT
+    variant, acc, endpoint = get_session_hardware_info()
+    hw_label = "CPU" if GPU_TYPE == "NONE" else (acc or GPU_TYPE)
 
     cfg = {
         "run_id": RUN_ID,
+        "session_name": SESSION,
+        "session_slug": SESSION_SLUG,
+        "gpu": "none" if GPU_TYPE == "NONE" else GPU_TYPE,
+        "hardware": hw_label,
+        "high_mem": HIGH_MEM,
+        "endpoint": endpoint,
+        "run_url": GITHUB_RUN_URL,
         "boot_ts": BOOT_TS,
         "drive_folder": DRIVE_FOLDER,
         "notebook_name": NOTEBOOK_NAME,
         "out_nb_rel": f"{stem}_output.ipynb",
+        "out_nb_scoped_rel": f"{stem}_output_{SESSION_SLUG}.ipynb",
         "cells_spec": CELLS_SPEC,
         "selected_cells": selected_cells,
         "cell_timeout": nb_timeout,
@@ -1454,6 +1712,7 @@ import traceback
 
 CFG = {repr(cfg)}
 PID_FILE = "/tmp/colab_job.pid"
+WORKER_STATE_FILE = "/tmp/colab_worker_state.json"
 RESULT_FILE = "/tmp/job_result.json"
 RUN_NB = "/tmp/_run.ipynb"
 OUT_NB = "/tmp/_output.ipynb"
@@ -1462,11 +1721,17 @@ OFFSET_FILE = "/tmp/vm_watch_offset.txt"
 PLOTS_DIR = "/tmp/extracted_plots"
 AUDIT_FILE = "/tmp/cell_audit.json"
 STATUS_FILE = "/tmp/run_status.json"
+REGISTRY_FILE = "/tmp/session_registry.json"
+
+SESSION_NAME = CFG["session_name"]
+SESSION_SLUG = CFG["session_slug"]
+NEXT_CMD_SCOPED = f"_colab_runner/next_cmd_{{SESSION_SLUG}}.json"
+NEXT_CMD_GLOBAL = "_colab_runner/next_cmd.json"
 
 PROJECT_SLUG = re.sub(r"[^a-zA-Z0-9_.-]+", "_", CFG["drive_folder"]).strip("_") or "default"
-KERNEL_CONN_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.json"
-KERNEL_PID_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.pid"
-KERNEL_LOG_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}.log"
+KERNEL_CONN_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}_{{SESSION_SLUG}}.json"
+KERNEL_PID_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}_{{SESSION_SLUG}}.pid"
+KERNEL_LOG_FILE = f"/tmp/persistent_kernel_{{PROJECT_SLUG}}_{{SESSION_SLUG}}.log"
 
 if "/tmp" not in sys.path:
     sys.path.insert(0, "/tmp")
@@ -1491,8 +1756,16 @@ def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+def set_local_worker_state(phase):
+    try:
+        with open(WORKER_STATE_FILE, "w", encoding="utf-8") as wf:
+            json.dump({{"pid": os.getpid(), "phase": phase, "run_id": CFG["run_id"], "updated_at": utc_now()}}, wf)
+    except Exception:
+        pass
+
+
 def log(msg):
-    line = f"[{{utc_now()}}] {{msg}}"
+    line = f"[{{utc_now()}}] [{{SESSION_NAME}}] {{msg}}"
     with LOG_LOCK:
         try:
             with open(LOG_FILE, "a", encoding="utf-8") as lf:
@@ -1502,18 +1775,45 @@ def log(msg):
 
 
 def _parse_next_cmd_type(cmd_obj):
-    # Accept both "cmd" and "action" keys; normalize RUN_CELLS -> RUN.
     raw = str(cmd_obj.get("cmd") or cmd_obj.get("action") or "").strip().upper()
     if raw == "RUN_CELLS":
         return "RUN"
     return raw
 
 
-def _consume_next_cmd_on_drive():
+def _cmd_targets_this_worker(cmd_obj, is_scoped):
+    if is_scoped:
+        return True
+    target_sess = str(cmd_obj.get("session_name") or "").strip()
+    target_run = str(cmd_obj.get("run_id") or "").strip()
+    if target_sess:
+        return target_sess == SESSION_NAME
+    if target_run:
+        return target_run == CFG["run_id"]
+    return SESSION_NAME == "colab_t4"
+
+
+def _download_next_cmd(tmp_path):
+    for remote_path, is_scoped in ((NEXT_CMD_SCOPED, True), (NEXT_CMD_GLOBAL, False)):
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        if DRIVE.copyto_download(remote_path, tmp_path) and os.path.exists(tmp_path):
+            try:
+                obj = json.load(open(tmp_path, "r", encoding="utf-8"))
+                if _cmd_targets_this_worker(obj, is_scoped):
+                    return obj, remote_path
+            except Exception:
+                continue
+    return None, ""
+
+
+def _consume_next_cmd_on_drive(remote_path):
+    if not remote_path:
+        return
     try:
-        n_tr = DRIVE.trash_all_by_name("_colab_runner/next_cmd.json")
+        n_tr = DRIVE.trash_all_by_name(remote_path)
         if n_tr:
-            log(f"[NEXT_CMD] Consumed and trashed {{n_tr}} next_cmd.json file(s) on Drive.")
+            log(f"[NEXT_CMD] Consumed and trashed {{n_tr}} file(s) at {{remote_path}}.")
     except Exception as te:
         log(f"[NEXT_CMD TRASH WARN] {{te}}")
 
@@ -1524,7 +1824,7 @@ def _sync_project_from_drive(folder, dst_root):
         n_dl = DRIVE.copy_download_dir(
             folder,
             dst_root,
-            excludes=["*_output.ipynb", "logs/**"],
+            excludes=["*_output*.ipynb", "logs/**"],
             update=True,
             workers=4,
         )
@@ -1615,7 +1915,6 @@ def _run_silent_code(kc, code, timeout_sec=30):
 
 
 def _hot_reload_project_modules(kc, root):
-    # Python 3.13-safe module hot-reload (no stdlib `imp` dependency)
     code = (
         "import importlib, os, sys\\n"
         "importlib.invalidate_caches()\\n"
@@ -1667,7 +1966,7 @@ def ensure_persistent_kernel(BlockingKernelClient, root, reset=False):
     env["PYTHONPATH"] = root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["TQDM_DISABLE"] = "1"
     with open(KERNEL_LOG_FILE, "a", encoding="utf-8") as klf:
-        klf.write(f"\\n[{{utc_now()}}] Booting persistent ipykernel for {{CFG['drive_folder']}}\\n")
+        klf.write(f"\\n[{{utc_now()}}] Booting persistent ipykernel for {{CFG['drive_folder']}} ({{SESSION_NAME}})\\n")
         p = subprocess.Popen(
             [sys.executable, "-m", "ipykernel_launcher", "-f", KERNEL_CONN_FILE],
             cwd=root,
@@ -1802,28 +2101,141 @@ def execute_cell_on_kernel(kc, kernel_pid, nbformat_mod, cell, timeout_sec):
         raise PersistentCellError(f"{{cell_error[0]}}: {{cell_error[1]}}")
 
 
-def write_and_push_status(state, reason=""):
+UPDATE_TRACKER = {{
+    "update_seq": 0,
+    "update_event": "BOOT",
+    "current_cell": "",
+    "completed_cells": [],
+    "updated_files": [],
+    "last_output_tail": "",
+    "last_update_at": "",
+}}
+
+
+def _extract_latest_output_tail(nb, target_cell_idx=None, max_chars=500):
+    try:
+        code_cells = [c for c in nb.cells if c.cell_type == "code"]
+        chosen = None
+        if target_cell_idx is not None:
+            for idx, c in enumerate(code_cells, 1):
+                orig = c.get("metadata", {{}}).get("orig_code_cell_index", idx)
+                if orig == target_cell_idx:
+                    chosen = c
+                    break
+        if chosen is None:
+            for c in reversed(code_cells):
+                if c.get("outputs"):
+                    chosen = c
+                    break
+        if chosen is None:
+            return ""
+        chunks = []
+        for o in list(chosen.get("outputs", [])):
+            otype = o.get("output_type")
+            if otype == "stream":
+                txt = o.get("text", "")
+                chunks.append("".join(txt) if isinstance(txt, list) else str(txt))
+            elif otype in ("display_data", "execute_result"):
+                txt = o.get("data", {{}}).get("text/plain", "")
+                if txt:
+                    chunks.append("".join(txt) if isinstance(txt, list) else str(txt))
+            elif otype == "error":
+                chunks.append(f"{{o.get('ename', 'Error')}}: {{o.get('evalue', '')}}")
+        raw = "\\n".join(chunks).strip()
+        if not raw:
+            return ""
+        tail = raw[-max_chars:]
+        tail = "\\n".join(line.rstrip() for line in tail.splitlines() if line.strip())
+        return tail[-max_chars:]
+    except Exception:
+        return ""
+
+
+def _record_progress_update(update_event, updated_files=None, output_tail=None):
+    UPDATE_TRACKER["update_seq"] = int(UPDATE_TRACKER.get("update_seq", 0)) + 1
+    UPDATE_TRACKER["update_event"] = update_event
+    UPDATE_TRACKER["last_update_at"] = utc_now()
+    if updated_files is not None:
+        cleaned = []
+        for fp in updated_files:
+            if fp.endswith("/logs/run_status.json") or fp.endswith("/logs/vm_run.log") or fp.endswith("/logs/cell_audit.json"):
+                continue
+            if fp not in cleaned:
+                cleaned.append(fp)
+        UPDATE_TRACKER["updated_files"] = cleaned[:30]
+    if output_tail is not None:
+        UPDATE_TRACKER["last_output_tail"] = str(output_tail)[:500]
+
+
+def push_vm_session_registry(reg_state, reason="", idle_since=""):
+    reg = {{
+        "session_name": SESSION_NAME,
+        "session_slug": SESSION_SLUG,
+        "gpu": CFG["gpu"],
+        "hardware": CFG["hardware"],
+        "high_mem": CFG["high_mem"],
+        "state": reg_state,
+        "drive_folder": CFG["drive_folder"],
+        "notebook_name": CFG["notebook_name"],
+        "cells": CFG["cells_spec"],
+        "current_cell": UPDATE_TRACKER.get("current_cell", ""),
+        "completed_cells": list(UPDATE_TRACKER.get("completed_cells", [])),
+        "update_seq": int(UPDATE_TRACKER.get("update_seq", 0)),
+        "update_event": UPDATE_TRACKER.get("update_event", ""),
+        "updated_files": list(UPDATE_TRACKER.get("updated_files", [])),
+        "last_output_tail": UPDATE_TRACKER.get("last_output_tail", ""),
+        "last_update_at": UPDATE_TRACKER.get("last_update_at", ""),
+        "run_id": CFG["run_id"],
+        "kernel_pid": _read_kernel_pid(),
+        "reason": (reason or CURRENT_REASON)[:500],
+        "run_url": CFG.get("run_url", ""),
+        "endpoint": CFG.get("endpoint", ""),
+        "idle_since": idle_since,
+        "last_seen": utc_now(),
+    }}
+    with open(REGISTRY_FILE, "w", encoding="utf-8") as rf:
+        json.dump(reg, rf, indent=2)
+    try:
+        DRIVE.copyto_upload(REGISTRY_FILE, f"_colab_runner/session_registry/{{SESSION_SLUG}}.json")
+    except Exception as e:
+        log(f"[REGISTRY WARN] {{e}}")
+
+
+def write_and_push_status(state, reason="", reg_state=None, idle_since=""):
     global CURRENT_REASON
     if reason:
         CURRENT_REASON = reason
     payload = {{
         "run_id": CFG["run_id"],
+        "session_name": SESSION_NAME,
+        "gpu": CFG["gpu"],
         "drive_folder": CFG["drive_folder"],
         "notebook": CFG["notebook_name"],
         "state": state,
         "reason": reason or CURRENT_REASON,
+        "current_cell": UPDATE_TRACKER.get("current_cell", ""),
+        "completed_cells": list(UPDATE_TRACKER.get("completed_cells", [])),
+        "update_seq": int(UPDATE_TRACKER.get("update_seq", 0)),
+        "update_event": UPDATE_TRACKER.get("update_event", ""),
+        "updated_files": list(UPDATE_TRACKER.get("updated_files", [])),
+        "last_output_tail": UPDATE_TRACKER.get("last_output_tail", ""),
+        "last_update_at": UPDATE_TRACKER.get("last_update_at", ""),
+        "run_url": CFG.get("run_url", ""),
         "last_seen": utc_now(),
     }}
     with open(STATUS_FILE, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
     try:
+        DRIVE.copyto_upload(STATUS_FILE, f"{{CFG['drive_folder']}}/logs/run_status_{{SESSION_SLUG}}.json")
         DRIVE.copyto_upload(STATUS_FILE, f"{{CFG['drive_folder']}}/logs/run_status.json")
     except Exception as e:
         log(f"[DRIVE STATUS WARN] {{e}}")
+    push_vm_session_registry(reg_state or state, reason=reason or CURRENT_REASON, idle_since=idle_since)
     if os.path.exists(LOG_FILE):
         try:
+            DRIVE.copyto_upload(LOG_FILE, f"{{CFG['drive_folder']}}/logs/vm_run_{{SESSION_SLUG}}.log")
             DRIVE.copyto_upload(LOG_FILE, f"{{CFG['drive_folder']}}/logs/vm_run.log")
-            DRIVE.copyto_upload(LOG_FILE, f"{{CFG['drive_folder']}}/logs/history/vm_run_{{CFG['boot_ts']}}_{{CFG['run_id']}}.log")
+            DRIVE.copyto_upload(LOG_FILE, f"{{CFG['drive_folder']}}/logs/history/vm_run_{{CFG['boot_ts']}}_{{SESSION_SLUG}}_{{CFG['run_id']}}.log")
         except Exception as e:
             log(f"[DRIVE LOG WARN] {{e}}")
 
@@ -1836,7 +2248,7 @@ def push_heavy_outputs(root):
             DRIVE.copy_upload_dir(
                 root,
                 CFG["drive_folder"],
-                excludes=["data/**", "*.tmp", "*.part"],
+                excludes=["data/**", "logs/**", "*_output*.ipynb", "*.tmp", "*.part"],
                 update=True,
                 workers=4,
             )
@@ -1860,6 +2272,8 @@ def audit_and_extract_plots(nb):
     os.makedirs(PLOTS_DIR, exist_ok=True)
     report = {{
         "run_id": CFG["run_id"],
+        "session_name": SESSION_NAME,
+        "gpu": CFG["gpu"],
         "drive_folder": CFG["drive_folder"],
         "notebook": CFG["notebook_name"],
         "cells_spec": CFG["cells_spec"],
@@ -1875,7 +2289,7 @@ def audit_and_extract_plots(nb):
     for idx, cell in enumerate(code_cells, 1):
         orig_idx = cell.get("metadata", {{}}).get("orig_code_cell_index", idx)
         ec = cell.get("execution_count")
-        outputs = cell.get("outputs", [])
+        outputs = list(cell.get("outputs", []))
         errs = [o for o in outputs if o.get("output_type") == "error"]
         stdout_chunks = []
         cell_plots = []
@@ -1925,8 +2339,9 @@ def audit_and_extract_plots(nb):
     return report
 
 
-def push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason="", push_outputs=False):
+def push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason="", push_outputs=False, update_event="SNAPSHOT_2M", target_cell_idx=None):
     with PUSH_LOCK:
+        DRIVE.reset_upload_tracker()
         try:
             nbformat_mod.write(nb, OUT_NB)
             audit_and_extract_plots(nb)
@@ -1936,14 +2351,21 @@ def push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason="", push_
             push_heavy_outputs(root)
         try:
             if os.path.exists(OUT_NB):
+                DRIVE.copyto_upload(OUT_NB, f"{{CFG['drive_folder']}}/{{CFG['out_nb_scoped_rel']}}")
                 DRIVE.copyto_upload(OUT_NB, f"{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}")
             if os.path.exists(AUDIT_FILE):
+                DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/cell_audit_{{SESSION_SLUG}}.json")
                 DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/cell_audit.json")
-                DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json")
+                DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{SESSION_SLUG}}_{{CFG['run_id']}}.json")
             if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
-                DRIVE.sync_upload_dir(PLOTS_DIR, f"{{CFG['drive_folder']}}/logs/plots")
+                # Non-destructive copy to shared logs/plots + clean sync to per-session logs/plots_<session>
+                DRIVE.sync_upload_dir(PLOTS_DIR, f"{{CFG['drive_folder']}}/logs/plots_{{SESSION_SLUG}}")
+                DRIVE.copy_upload_dir(PLOTS_DIR, f"{{CFG['drive_folder']}}/logs/plots", update=True, workers=4)
         except Exception as e:
             log(f"[DRIVE SNAP WARN] {{e}}")
+        uploaded = DRIVE.get_uploaded_files(limit=30)
+        tail = _extract_latest_output_tail(nb, target_cell_idx=target_cell_idx, max_chars=500)
+        _record_progress_update(update_event, updated_files=uploaded, output_tail=tail)
         write_and_push_status(state, reason)
 
 
@@ -1956,6 +2378,7 @@ LAST_PROGRESS_NOTIFY = 0.0
 def _emit_job_event(state, reason="", folder=None, notebook=None, cells=None, run_id=None):
     ev = {{
         "state": state,
+        "session_name": SESSION_NAME,
         "drive_folder": folder or CFG["drive_folder"],
         "notebook": notebook or CFG["notebook_name"],
         "cells": cells or CFG["cells_spec"],
@@ -1969,11 +2392,8 @@ def _check_abort_cmd(interrupt_if_running=True):
     if ABORT_EVENT.is_set():
         return True
     try:
-        tmp_path = "/tmp/_abort_poll_cmd.json"
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        if DRIVE.copyto_download("_colab_runner/next_cmd.json", tmp_path) and os.path.exists(tmp_path):
-            cmd_obj = json.load(open(tmp_path, "r", encoding="utf-8"))
+        cmd_obj, remote_path = _download_next_cmd("/tmp/_abort_poll_cmd.json")
+        if cmd_obj is not None:
             cmd_id = str(cmd_obj.get("cmd_id", "")).strip()
             cmd_type = _parse_next_cmd_type(cmd_obj)
             if cmd_id and cmd_id != CMD_STATE["last_cmd_id"] and cmd_type in ("ABORT_BATCH", "ABORT", "CANCEL_BATCH"):
@@ -1982,7 +2402,8 @@ def _check_abort_cmd(interrupt_if_running=True):
                 CMD_STATE["abort_reason"] = str(cmd_obj.get("reason", "")).strip() or f"Aborted by next_cmd ({{cmd_id}})"
                 ABORT_EVENT.set()
                 log(f"[ABORT_BATCH] Received {{cmd_type}} (cmd_id={{cmd_id}}): {{CMD_STATE['abort_reason']}}")
-                _consume_next_cmd_on_drive()
+                _consume_next_cmd_on_drive(remote_path)
+                push_vm_session_registry("ABORTING", CMD_STATE["abort_reason"])
                 kpid = CMD_STATE.get("kernel_pid")
                 if interrupt_if_running and kpid and _pid_alive(kpid):
                     try:
@@ -2002,7 +2423,7 @@ def background_loop(root, nbformat_mod, nb):
     last_heavy = time.time()
     with PROGRESS_LOCK:
         LAST_PROGRESS_NOTIFY = time.time()
-    snap_sec = max(30, int(CFG.get("snapshot_interval_sec", 300)))
+    snap_sec = max(30, int(CFG.get("snapshot_interval_sec", 120)))
     notify_sec = max(0, int(CFG.get("progress_notify_sec", 600)))
     while not STOP_EVENT.wait(20):
         if _check_abort_cmd(interrupt_if_running=True):
@@ -2014,14 +2435,24 @@ def background_loop(root, nbformat_mod, nb):
         if (now - last_lease >= snap_sec) or need_notify:
             push_heavy = need_notify or (CFG["sync_interval_sec"] > 0 and (now - last_heavy) >= CFG["sync_interval_sec"])
             log(f"[PERIODIC SYNC {{snap_sec}}s] Pushing live snapshot (heavy={{push_heavy}}, notify={{need_notify}})...")
-            push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason=CURRENT_REASON, push_outputs=push_heavy)
+            cur_c = UPDATE_TRACKER.get("current_cell")
+            push_live_snapshot(
+                nbformat_mod,
+                nb,
+                root,
+                state="RUNNING",
+                reason=CURRENT_REASON,
+                push_outputs=push_heavy,
+                update_event="SNAPSHOT_2M",
+                target_cell_idx=(cur_c if isinstance(cur_c, int) else None),
+            )
             last_lease = now
             if push_heavy:
                 last_heavy = now
             if need_notify:
                 with PROGRESS_LOCK:
                     LAST_PROGRESS_NOTIFY = now
-                _emit_job_event("PROGRESS", f"{{notify_sec // 60}}m Drive sync — {{CURRENT_REASON}}")
+                _emit_job_event("RUNNING", f"{{notify_sec // 60}}m Drive sync — {{CURRENT_REASON}}")
 
 
 def main():
@@ -2029,9 +2460,10 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [BOOT] Persistent-kernel VM worker v3.8.3 (orphan reap + readonly session probe + next_cmd trash + full subdir sync + ABORT_BATCH + 10m/cell PROGRESS + pure-Python Drive v3 API, stay-attached 45m idle loop) started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [{{SESSION_NAME}}] [BOOT] Persistent-kernel VM worker v4.2.0 (hw={{CFG['hardware']}}, parallel-safe, live registry, 4-status email) started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
+    set_local_worker_state("BUSY_EXECUTING")
 
     os.environ["TQDM_DISABLE"] = "1"
     root = "/content/drive/MyDrive/" + CFG["drive_folder"]
@@ -2039,7 +2471,7 @@ def main():
     os.environ["PYTHONPATH"] = root + (":" + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
 
     write_and_push_status("RUNNING", "Syncing Drive files via Drive API v3")
-    log(f"[START] run_id={{CFG['run_id']}} folder={{CFG['drive_folder']}} nb={{CFG['notebook_name']}} cells={{CFG['cells_spec']}} reset_kernel={{CFG['reset_kernel']}}")
+    log(f"[START] run_id={{CFG['run_id']}} session={{SESSION_NAME}} hw={{CFG['hardware']}} folder={{CFG['drive_folder']}} nb={{CFG['notebook_name']}} cells={{CFG['cells_spec']}} reset_kernel={{CFG['reset_kernel']}}")
 
     try:
         _sync_project_from_drive(CFG["drive_folder"], root)
@@ -2114,7 +2546,15 @@ def main():
 
     def _run_one_job(cur_nb_path, cur_run_id, cur_cells_spec, cur_reset, cur_folder, cur_nb_name):
         global STOP_EVENT, LAST_PROGRESS_NOTIFY
+        set_local_worker_state("BUSY_EXECUTING")
         ABORT_EVENT.clear()
+        UPDATE_TRACKER["update_seq"] = 0
+        UPDATE_TRACKER["update_event"] = "BOOT"
+        UPDATE_TRACKER["current_cell"] = ""
+        UPDATE_TRACKER["completed_cells"] = []
+        UPDATE_TRACKER["updated_files"] = []
+        UPDATE_TRACKER["last_output_tail"] = ""
+        UPDATE_TRACKER["last_update_at"] = utc_now()
         CMD_STATE["abort_cmd_id"] = ""
         CMD_STATE["abort_reason"] = ""
         CMD_STATE["kernel_pid"] = None
@@ -2125,6 +2565,7 @@ def main():
         CFG["notebook_name"] = cur_nb_name
         stem = cur_nb_name.removesuffix(".ipynb")
         CFG["out_nb_rel"] = f"{{stem}}_output.ipynb"
+        CFG["out_nb_scoped_rel"] = f"{{stem}}_output_{{SESSION_SLUG}}.ipynb"
         nb = nbformat.read(cur_nb_path, as_version=4)
         STOP_EVENT = threading.Event()
         bg = threading.Thread(target=background_loop, args=(root, nbformat, nb), daemon=True)
@@ -2151,23 +2592,35 @@ def main():
                         break
                     synced_after_last_cell = False
                     orig_idx = cell.get("metadata", {{}}).get("orig_code_cell_index", cell_pos + 1)
+                    UPDATE_TRACKER["current_cell"] = orig_idx
                     step_msg = f"Running cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}}) [kernel pid={{kernel_pid}}]"
                     log(f"[CELL START] {{step_msg}}")
                     with PUSH_LOCK:
                         write_and_push_status("RUNNING", step_msg)
                     execute_cell_on_kernel(kc, kernel_pid, nbformat, cell, CFG["cell_timeout"])
                     if cell.cell_type == "code":
+                        if orig_idx not in UPDATE_TRACKER["completed_cells"]:
+                            UPDATE_TRACKER["completed_cells"].append(orig_idx)
                         done_msg = f"Completed cell {{orig_idx}} ({{cell_pos + 1}}/{{total_cells}})"
                         is_last = (cell_pos + 1) == total_cells
                         if is_last:
                             log(f"[CELL DONE] {{done_msg}} — proceeding directly to final push...")
                         else:
                             log(f"[CELL DONE] {{done_msg}} — syncing outputs & *_output.ipynb to Drive...")
-                            push_live_snapshot(nbformat, nb, root, state="RUNNING", reason=done_msg, push_outputs=True)
+                            push_live_snapshot(
+                                nbformat,
+                                nb,
+                                root,
+                                state="RUNNING",
+                                reason=done_msg,
+                                push_outputs=True,
+                                update_event="CELL_FINISHED",
+                                target_cell_idx=orig_idx,
+                            )
                             synced_after_last_cell = True
                             with PROGRESS_LOCK:
                                 LAST_PROGRESS_NOTIFY = time.time()
-                            _emit_job_event("PROGRESS", f"{{done_msg}} — outputs synced to Drive (inspect/continue/abort)")
+                            _emit_job_event("RUNNING", f"{{done_msg}} — outputs synced to Drive (inspect/continue/abort)")
         except PersistentDeadKernelError as e:
             final_state = "FAILED"
             final_reason = f"Persistent kernel died (likely RAM/CUDA OOM): {{e}}"
@@ -2209,31 +2662,38 @@ def main():
 
             log("[FINAL PUSH] Pushing heavy outputs, *_output.ipynb, audit, and plots...")
             with PUSH_LOCK:
+                DRIVE.reset_upload_tracker()
                 if not synced_after_last_cell:
                     push_heavy_outputs(root)
                 try:
                     if os.path.exists(OUT_NB):
+                        DRIVE.copyto_upload(OUT_NB, f"{{CFG['drive_folder']}}/{{CFG['out_nb_scoped_rel']}}")
                         DRIVE.copyto_upload(OUT_NB, f"{{CFG['drive_folder']}}/{{CFG['out_nb_rel']}}")
                     if os.path.exists(AUDIT_FILE):
+                        DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/cell_audit_{{SESSION_SLUG}}.json")
                         DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/cell_audit.json")
-                        DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{CFG['run_id']}}.json")
+                        DRIVE.copyto_upload(AUDIT_FILE, f"{{CFG['drive_folder']}}/logs/history/cell_audit_{{CFG['boot_ts']}}_{{SESSION_SLUG}}_{{CFG['run_id']}}.json")
+                        DRIVE.copyto_upload(AUDIT_FILE, f"_colab_runner/latest_audit_{{SESSION_SLUG}}.json")
                         DRIVE.copyto_upload(AUDIT_FILE, "_colab_runner/latest_audit.json")
                     if os.path.exists(PLOTS_DIR) and os.listdir(PLOTS_DIR):
-                        DRIVE.sync_upload_dir(PLOTS_DIR, f"{{CFG['drive_folder']}}/logs/plots")
+                        DRIVE.sync_upload_dir(PLOTS_DIR, f"{{CFG['drive_folder']}}/logs/plots_{{SESSION_SLUG}}")
+                        DRIVE.copy_upload_dir(PLOTS_DIR, f"{{CFG['drive_folder']}}/logs/plots", update=True, workers=4)
                 except Exception as e:
                     log(f"[DRIVE FINAL PUSH WARN] {{e}}")
-                log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays alive)")
-                write_and_push_status(final_state, final_reason)
+                final_uploaded = DRIVE.get_uploaded_files(limit=30)
+                final_tail = _extract_latest_output_tail(nb, max_chars=500)
+                _record_progress_update(final_state, updated_files=final_uploaded, output_tail=final_tail)
+                log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays warm)")
+                write_and_push_status(final_state, final_reason, reg_state="IDLE_WARM", idle_since=utc_now())
         return final_state, final_reason
 
     idle_timeout_sec = max(0, int(CFG.get("idle_timeout_sec", 2700)))
     idle_poll_sec = max(3, int(CFG.get("idle_poll_sec", 5)))
     next_cmd_local = "/tmp/next_cmd.json"
     try:
-        if os.path.exists(next_cmd_local):
-            os.remove(next_cmd_local)
-        if DRIVE.copyto_download("_colab_runner/next_cmd.json", next_cmd_local) and os.path.exists(next_cmd_local):
-            CMD_STATE["last_cmd_id"] = str(json.load(open(next_cmd_local, "r", encoding="utf-8")).get("cmd_id", ""))
+        init_cmd, _ = _download_next_cmd(next_cmd_local)
+        if init_cmd is not None:
+            CMD_STATE["last_cmd_id"] = str(init_cmd.get("cmd_id", ""))
     except Exception:
         pass
 
@@ -2242,6 +2702,7 @@ def main():
     )
     ev = {{
         "state": final_state,
+        "session_name": SESSION_NAME,
         "drive_folder": CFG["drive_folder"],
         "notebook": CFG["notebook_name"],
         "cells": CFG["cells_spec"],
@@ -2252,29 +2713,32 @@ def main():
 
     if idle_timeout_sec > 0:
         idle_start = time.time()
+        idle_since_iso = utc_now()
         last_idle_log = idle_start
-        log(f"[IDLE_WAIT] Staying attached for up to {{idle_timeout_sec // 60}} min waiting for gdrive:_colab_runner/next_cmd.json...")
+        set_local_worker_state("IDLE_WARM")
+        push_vm_session_registry("IDLE_WARM", f"Warm idle after {{final_state}}", idle_since=idle_since_iso)
+        log(f"[IDLE_WAIT] Staying attached for up to {{idle_timeout_sec // 60}} min waiting for {{NEXT_CMD_SCOPED}} (or {{NEXT_CMD_GLOBAL}})...")
         while True:
             elapsed_idle = time.time() - idle_start
             if elapsed_idle >= idle_timeout_sec:
                 log(f"[IDLE_TIMEOUT] Reached {{idle_timeout_sec // 60}} min idle with no new command; shutting down cleanly.")
                 final_state = "SAVED_AND_KILLED"
                 final_reason = f"Idle timeout after {{idle_timeout_sec // 60}} min"
-                write_and_push_status(final_state, final_reason)
+                write_and_push_status(final_state, final_reason, reg_state="STOPPED")
                 break
-            if time.time() - last_idle_log >= 300:
-                log(f"[IDLE_WAIT] Still warm ({{int(elapsed_idle // 60)}}m/{{idle_timeout_sec // 60}}m idle)")
+            if time.time() - last_idle_log >= 60:
+                push_vm_session_registry("IDLE_WARM", f"Warm idle ({{int(elapsed_idle // 60)}}m/{{idle_timeout_sec // 60}}m)", idle_since=idle_since_iso)
+                if int(elapsed_idle // 60) % 5 == 0:
+                    log(f"[IDLE_WAIT] Still warm ({{int(elapsed_idle // 60)}}m/{{idle_timeout_sec // 60}}m idle)")
                 last_idle_log = time.time()
             try:
-                if os.path.exists(next_cmd_local):
-                    os.remove(next_cmd_local)
-                if DRIVE.copyto_download("_colab_runner/next_cmd.json", next_cmd_local) and os.path.exists(next_cmd_local):
-                    cmd_obj = json.load(open(next_cmd_local, "r", encoding="utf-8"))
+                cmd_obj, remote_path = _download_next_cmd(next_cmd_local)
+                if cmd_obj is not None:
                     cmd_id = str(cmd_obj.get("cmd_id", "")).strip()
                     cmd_type = _parse_next_cmd_type(cmd_obj)
                     if cmd_id and cmd_id != CMD_STATE["last_cmd_id"]:
                         CMD_STATE["last_cmd_id"] = cmd_id
-                        _consume_next_cmd_on_drive()
+                        _consume_next_cmd_on_drive(remote_path)
                         if cmd_type in ("ABORT_BATCH", "ABORT", "CANCEL_BATCH"):
                             log(f"[NEXT_CMD] Received {{cmd_type}} (cmd_id={{cmd_id}}) while idle — kernel remains warm.")
                             continue
@@ -2284,7 +2748,7 @@ def main():
                                 push_heavy_outputs(root)
                             final_state = "SAVED_AND_KILLED"
                             final_reason = f"Stopped by next_cmd ({{cmd_id}})"
-                            write_and_push_status(final_state, final_reason)
+                            write_and_push_status(final_state, final_reason, reg_state="STOPPED")
                             break
                         if cmd_type == "RUN":
                             n_folder = str(cmd_obj.get("drive_folder", CFG["drive_folder"])).strip() or CFG["drive_folder"]
@@ -2305,12 +2769,14 @@ def main():
                             DRIVE.copyto_download(f"{{n_folder}}/{{n_nb}}", nb_full)
                             if not os.path.exists(nb_full):
                                 final_state, final_reason = "FAILED", f"Missing notebook {{n_folder}}/{{n_nb}}"
+                                write_and_push_status(final_state, final_reason, reg_state="IDLE_WARM", idle_since=utc_now())
                             else:
                                 sel, n_rst = _filter_nb_vm(nb_full, nb_filt, n_cells)
                                 CFG["selected_cells"] = sel
                                 final_state, final_reason = _run_one_job(nb_filt, n_run_id, n_cells, (n_rst or n_reset_flag), n_folder, n_nb)
                             ev = {{
                                 "state": final_state,
+                                "session_name": SESSION_NAME,
                                 "drive_folder": n_folder,
                                 "notebook": n_nb,
                                 "cells": n_cells,
@@ -2319,7 +2785,10 @@ def main():
                             }}
                             log(f"[IDLE_JOB_EVENT] {{json.dumps(ev)}}")
                             idle_start = time.time()
+                            idle_since_iso = utc_now()
                             last_idle_log = idle_start
+                            set_local_worker_state("IDLE_WARM")
+                            push_vm_session_registry("IDLE_WARM", f"Warm idle after {{final_state}}", idle_since=idle_since_iso)
                             continue
                         log(f"[NEXT_CMD WARN] Unrecognized cmd/action={{cmd_type!r}} in cmd_id={{cmd_id}}; expected RUN, ABORT_BATCH, or SAVE_AND_KILL.")
             except Exception as e:
@@ -2328,8 +2797,9 @@ def main():
 
     with open(RESULT_FILE, "w", encoding="utf-8") as rf:
         json.dump({{"state": final_state, "reason": final_reason}}, rf)
-    if os.path.exists(PID_FILE):
-        os.remove(PID_FILE)
+    for p in (PID_FILE, WORKER_STATE_FILE):
+        if os.path.exists(p):
+            os.remove(p)
 
 
 if __name__ == "__main__":
@@ -2346,8 +2816,13 @@ def run_relay_test():
         except Exception:
             pass
     total_sec = handoff_sec + 90
-    print(f"[RELAY_TEST] Running {total_sec}s GPU test with early overlapping handoff (handoff={handoff_sec}s)...", flush=True)
-    provision_fresh_session(["new", "-s", SESSION, "--gpu", GPU_TYPE])
+    print(f"[RELAY_TEST] Running {total_sec}s test on gpu={GPU_TYPE} with early overlapping handoff (handoff={handoff_sec}s)...", flush=True)
+    new_args = ["new", "-s", SESSION]
+    if GPU_TYPE != "NONE":
+        new_args += ["--gpu", GPU_TYPE]
+    if HIGH_MEM:
+        new_args.append("--high-mem")
+    provision_fresh_session(new_args)
     persist_sessions_now()
 
     launch_py = os.path.abspath("work/_launch_relay_test.py")
@@ -2417,7 +2892,7 @@ if folder:
     root = '/content/drive/MyDrive/' + folder
     if os.path.exists(root):
         if {sync_all!r}:
-            drive.copy_upload_dir(root, folder, excludes=['data/**', '*.tmp', '*.part'], update=True, workers=4)
+            drive.copy_upload_dir(root, folder, excludes=['data/**', 'logs/**', '*_output*.ipynb', '*.tmp', '*.part'], update=True, workers=4)
         else:
             for sub in {repr(push_subs)}:
                 src = os.path.join(root, sub)
@@ -2425,7 +2900,8 @@ if folder:
                     drive.copy_upload_dir(src, f'{{folder}}/{{sub}}', excludes=['*.tmp', '*.part'], update=True, workers=4)
     status_path = '/tmp/run_status.json'
     with open(status_path, 'w') as f:
-        json.dump({{'run_id': {RUN_ID!r}, 'state': 'SAVED_AND_KILLED', 'last_seen': datetime.datetime.now(datetime.timezone.utc).isoformat()}}, f)
+        json.dump({{'run_id': {RUN_ID!r}, 'session_name': {SESSION!r}, 'state': 'SAVED_AND_KILLED', 'last_seen': datetime.datetime.now(datetime.timezone.utc).isoformat()}}, f)
+    drive.copyto_upload(status_path, f'{{folder}}/logs/run_status_{SESSION_SLUG}.json')
     drive.copyto_upload(status_path, f'{{folder}}/logs/run_status.json')
 print('[SAVE_AND_KILL PUSH DONE]', flush=True)
 """
@@ -2439,6 +2915,17 @@ def main():
         os.remove(NOTIFIED_MARKER)
     load_sheet_config()
     verify_colab_auth()
+
+    if ACTION == "LIST_SESSIONS":
+        snap = publish_live_colab_backends()
+        print(f"[LIST_SESSIONS] Published live backends: tracked={snap['tracked_sessions']} orphans={snap['untracked_orphans']}", flush=True)
+        return
+
+    if ACTION == "REAP_ORPHANS":
+        reaped = reap_untracked_colab_runtimes(force=True)
+        publish_live_colab_backends()
+        print(f"[REAP_ORPHANS] Reaped {reaped} untracked orphan runtime(s).", flush=True)
+        return
 
     if ACTION == "RELAY":
         hop = 2
@@ -2458,10 +2945,24 @@ def main():
         return
 
     if ACTION in ("KILL", "STOP"):
-        run_colab("stop", "-s", SESSION, check=False, capture=True)
-        reaped = reap_untracked_colab_runtimes()
-        persist_sessions_now()
-        print(f"[KILLED] Session '{SESSION}' terminated immediately (reaped {reaped} untracked runtime(s)).", flush=True)
+        stop_and_deregister_session(f"Killed by {ACTION} ({RUN_ID})")
+        print(f"[KILLED] Session '{SESSION}' terminated immediately (sibling sessions untouched).", flush=True)
+        return
+
+    if ACTION == "KILL_ALL":
+        merged = _build_merged_sessions_dict()
+        for s_name in list(merged.keys()):
+            print(f"[KILL_ALL] Stopping tracked session '{s_name}'...", flush=True)
+            with tempfile.TemporaryDirectory() as td:
+                tmp_cfg = os.path.join(td, "all.json")
+                with open(tmp_cfg, "w", encoding="utf-8") as f:
+                    json.dump(merged, f)
+                subprocess.run(["colab", "--config", tmp_cfg, "--auth=adc", "stop", "-s", s_name], check=False)
+            slug = re.sub(r"[^a-zA-Z0-9_.-]+", "_", s_name).strip("_") or s_name
+            subprocess.run(["rclone", "deletefile", f"gdrive:_colab_runner/sessions/{slug}.json"], check=False, capture_output=True)
+        reaped = reap_untracked_colab_runtimes(force=True)
+        publish_live_colab_backends()
+        print(f"[KILL_ALL] Stopped {len(merged)} tracked session(s) + reaped {reaped} orphan(s).", flush=True)
         return
 
     if ACTION == "SAVE_AND_KILL":
@@ -2470,10 +2971,8 @@ def main():
             graceful_save_and_kill_vm()
         else:
             print(f"[SAVE_AND_KILL] Session '{SESSION}' already stopped or unreachable.", flush=True)
-        run_colab("stop", "-s", SESSION, check=False, capture=True)
-        reaped = reap_untracked_colab_runtimes()
-        persist_sessions_now()
-        print(f"[SAVED & KILLED] Session '{SESSION}' shut down cleanly (reaped {reaped} untracked runtime(s)).", flush=True)
+        stop_and_deregister_session(f"Saved and killed ({RUN_ID})")
+        print(f"[SAVED & KILLED] Session '{SESSION}' shut down cleanly (sibling sessions untouched).", flush=True)
         return
 
     if ACTION == "HEARTBEAT":
@@ -2496,38 +2995,59 @@ def main():
     selected_cells, reset_kernel = prepare_filtered_notebook(nb_in, nb_run, CELLS_SPEC)
 
     alive = probe_session_alive()
+    if alive and not session_matches_requested_hardware():
+        print(f"[HW SWITCH] Stopping mismatched warm session '{SESSION}' before provisioning {GPU_TYPE}...", flush=True)
+        stop_and_deregister_session(f"Hardware switch to {GPU_TYPE}")
+        alive = False
+
     if alive:
-        print(f"[REUSE] Live Colab session '{SESSION}' detected — reusing warm VM!", flush=True)
+        print(f"[REUSE] Live Colab session '{SESSION}' (gpu={GPU_TYPE}) detected — reusing warm VM!", flush=True)
         is_fresh_vm = False
     else:
-        print(f"[BOOT] Provisioning fresh {GPU_TYPE} (high_mem={HIGH_MEM})...", flush=True)
+        hw_label = "CPU" if GPU_TYPE == "NONE" else GPU_TYPE
+        print(f"[BOOT] Provisioning fresh {hw_label} runtime for session '{SESSION}' (high_mem={HIGH_MEM})...", flush=True)
         new_args = ["new", "-s", SESSION]
-        if GPU_TYPE.lower() != "none":
+        if GPU_TYPE != "NONE":
             new_args += ["--gpu", GPU_TYPE]
         if HIGH_MEM:
             new_args.append("--high-mem")
         provision_fresh_session(new_args)
         persist_sessions_now()
+        publish_live_colab_backends()
         is_fresh_vm = True
 
     if not is_fresh_vm:
         busy_py = os.path.abspath("work/_check_busy.py")
         with open(busy_py, "w", encoding="utf-8") as f:
             f.write(
-                "import os, sys\n"
+                "import json, os, signal, sys, time\n"
                 "p = '/tmp/colab_job.pid'\n"
+                "sf = '/tmp/colab_worker_state.json'\n"
                 "if os.path.exists(p):\n"
                 "    try:\n"
-                "        os.kill(int(open(p).read().strip()), 0)\n"
-                "        print('GPU_BUSY')\n"
+                "        pid = int(open(p).read().strip())\n"
+                "        os.kill(pid, 0)\n"
+                "        phase = 'BUSY_EXECUTING'\n"
+                "        if os.path.exists(sf):\n"
+                "            try:\n"
+                "                phase = json.load(open(sf)).get('phase', 'BUSY_EXECUTING')\n"
+                "            except Exception:\n"
+                "                pass\n"
+                "        if phase == 'IDLE_WARM':\n"
+                "            # Cleanly hand off idle waiter while preserving persistent Jupyter kernel\n"
+                "            os.kill(pid, signal.SIGTERM)\n"
+                "            time.sleep(1)\n"
+                "            print('WORKER_IDLE_HANDOFF_OK')\n"
+                "            sys.exit(0)\n"
+                "        print('WORKER_BUSY')\n"
                 "        sys.exit(2)\n"
                 "    except OSError:\n"
                 "        pass\n"
-                "print('GPU_IDLE_OK')\n"
+                "print('WORKER_IDLE_OK')\n"
             )
         busy_res = run_colab("exec", "-s", SESSION, "--timeout", str(PROBE_TIMEOUT_SEC), "-f", busy_py, check=False, capture=True)
-        if "GPU_BUSY" in (busy_res.stdout or ""):
-            raise RuntimeError(f"[GPU_BUSY] Another job is still running on '{SESSION}'.")
+        if "WORKER_BUSY" in (busy_res.stdout or ""):
+            raise RuntimeError(f"[WORKER_BUSY] Another cell is actively executing on '{SESSION}'. Use ABORT_BATCH or pick another session.")
 
     vm_exec_path = os.path.abspath("work/_vm_exec.py")
     with open(vm_exec_path, "w", encoding="utf-8") as f:
