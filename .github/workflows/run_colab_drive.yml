@@ -257,10 +257,66 @@ jobs:
           TASK_OUTCOME: ${{ steps.exec_task.outcome }}
           GH_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [ ! -f "work/.notified_in_runner" ] && [ -n "$NOTIFY_RELAY_URL" ] && [ -n "$NOTIFY_RELAY_SECRET" ] && [ -n "$NOTIFY_TO" ]; then
+          if [ ! -f "work/.notified_in_runner" ] && [ ! -f "work/.email_disabled" ] && [ -n "$NOTIFY_RELAY_URL" ] && [ -n "$NOTIFY_RELAY_SECRET" ] && [ -n "$NOTIFY_TO" ]; then
             if [ "$ACTION" = "RUN" ] || [ "$ACTION" = "RELAY" ]; then
               python3 - << 'EOF' > /dev/null 2>&1 || true
-          import datetime, json, os, re, subprocess, tempfile, urllib.request
+          import datetime, json, os, re, subprocess, tempfile, urllib.request, xml.etree.ElementTree as ET, zipfile
+
+          def _sheet_email_enabled():
+              xlsx = os.path.abspath("work/_queue_config.xlsx")
+              if not os.path.exists(xlsx):
+                  subprocess.run(["rclone", "copyto", "gdrive:Colab_Job_Queue.xlsx", xlsx], check=False, capture_output=True)
+              if not os.path.exists(xlsx):
+                  return False
+              try:
+                  with zipfile.ZipFile(xlsx, "r") as zf:
+                      shared = []
+                      if "xl/sharedStrings.xml" in zf.namelist():
+                          root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                          for si in root.findall(".//{*}si"):
+                              shared.append("".join(t.text or "" for t in si.findall(".//{*}t")))
+                      wb = ET.fromstring(zf.read("xl/workbook.xml"))
+                      rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                      rid_to_target = {r.attrib.get("Id"): r.attrib.get("Target", "") for r in rels.findall(".//{*}Relationship")}
+                      target = None
+                      for sh in wb.findall(".//{*}sheet"):
+                          if (sh.attrib.get("name") or "").strip().lower() == "config":
+                              for k, v in sh.attrib.items():
+                                  if k.endswith("}id"):
+                                      target = rid_to_target.get(v)
+                                      break
+                      if not target:
+                          return False
+                      sheet_path = target.lstrip("/")
+                      if not sheet_path.startswith("xl/"):
+                          sheet_path = "xl/" + sheet_path
+                      sroot = ET.fromstring(zf.read(sheet_path))
+                      for row in sroot.findall(".//{*}row"):
+                          vals = {}
+                          for c in row.findall("{*}c"):
+                              ref = c.attrib.get("r", "")
+                              col = "".join(ch for ch in ref if ch.isalpha())
+                              t = c.attrib.get("t", "")
+                              v = c.find("{*}v")
+                              is_el = c.find("{*}is")
+                              val = ""
+                              if t == "s" and v is not None and v.text:
+                                  val = shared[int(v.text)]
+                              elif t == "b" and v is not None:
+                                  val = "TRUE" if v.text == "1" else "FALSE"
+                              elif t == "inlineStr" and is_el is not None:
+                                  val = "".join(x.text or "" for x in is_el.findall(".//{*}t"))
+                              elif v is not None and v.text:
+                                  val = v.text
+                              vals[col] = val.strip()
+                          if vals.get("A", "").strip().lower() == "email_notifications":
+                              return vals.get("B", "").strip().lower() in ("true", "1", "yes", "on")
+              except Exception:
+                  return False
+              return False
+
+          if not _sheet_email_enabled():
+              raise SystemExit(0)
 
           def std_status(raw):
               s = (raw or "").strip().upper()
@@ -298,6 +354,8 @@ jobs:
                           if not run_id or st.get("run_id") == run_id:
                               drive_state = str(st.get("state", "")).upper()
                               reason = str(st.get("reason", ""))
+                              if drive_state == "CAPACITY_WAIT":
+                                  raise SystemExit(0)
                               if drive_state == "RUNNING" and outcome == "success":
                                   raise SystemExit(0)
                               if drive_state in ("DONE", "FAILED", "ABORTED", "VM_LOST", "SAVED_AND_KILLED"):
@@ -311,7 +369,7 @@ jobs:
           now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
           project = (folder or "").strip("/").split("/")[-1] or action
           final_std = std_status(raw_status)
-          subject = f"[COLAB_JOB_EVENT] [{project}] {final_std}"
+          subject = f"[COLAB_JOB_EVENT] {final_std}"
           body = "\n".join([
               f"project: {project}",
               f"session_name: {session_name}",
