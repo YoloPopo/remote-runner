@@ -607,7 +607,7 @@ def _refresh_email_notifications_live() -> bool:
     try:
         xlsx = os.path.abspath("work/_queue_config_live.xlsx")
         res = subprocess.run(
-            ["rclone", "copyto", "gdrive:Colab_Job_Queue.xlsx", xlsx],
+            ["rclone", "copyto", "--ignore-times", "gdrive:Colab_Job_Queue.xlsx", xlsx],
             check=False,
             capture_output=True,
             timeout=25,
