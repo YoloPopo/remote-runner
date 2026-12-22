@@ -1,7 +1,7 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v4.2.0 — Full Parallel Multi-Session Orchestration + Live Sessions Registry + Targeted Mid-Cell ABORT_BATCH + True SAVE_AND_KILL VM Stop + Hardware-Mismatch Guard + Standardized 4-Status Email Subjects).
+Universal Attached Colab Runner for GitHub Actions (v4.2.1 — Full Parallel Multi-Session Orchestration + Live Sessions Registry + Targeted Mid-Cell ABORT_BATCH + True SAVE_AND_KILL VM Stop + Hardware-Mismatch Guard + Standardized 4-Status Email Subjects).
 
-Upgrades in v4.2.0 over v4.0.0:
+Upgrades in v4.2.1 over v4.0.0:
 - Live Sessions Registry for Google Sheet `Sessions` tab:
   - Writes per-session live metadata to `gdrive:_colab_runner/session_registry/<session_slug>.json`
     (`session_name`, `gpu`, `high_mem`, `state` = BOOTING/RUNNING/IDLE_WARM/ABORTING/STOPPED/FAILED,
@@ -99,6 +99,8 @@ NOTIFY_RELAY_URL = os.environ.get("NOTIFY_RELAY_URL", "").strip()
 NOTIFY_RELAY_SECRET = os.environ.get("NOTIFY_RELAY_SECRET", "").strip()
 NOTIFY_TO = os.environ.get("NOTIFY_TO", "").strip()
 NOTIFIED_MARKER = os.path.abspath("work/.notified_in_runner")
+EMAIL_DISABLED_MARKER = os.path.abspath("work/.email_disabled")
+EMAIL_NOTIFICATIONS = os.environ.get("EMAIL_NOTIFICATIONS", "false").strip().lower() in ("true", "1", "yes", "on")
 
 
 def standardize_email_status(raw_status: str) -> str:
@@ -187,6 +189,7 @@ def _parse_config_tab_from_xlsx(xlsx_path: str) -> dict[str, str]:
 def load_sheet_config():
     global CELL_TIMEOUT, ATTACHED_TIMEOUT, RELAY_HANDOFF_SEC
     global SYNC_INTERVAL_SEC, SNAPSHOT_INTERVAL_SEC, PROBE_TIMEOUT_SEC, SURVIVAL_INTERVALS_RAW, IDLE_TIMEOUT_MIN
+    global EMAIL_NOTIFICATIONS
     os.makedirs("work", exist_ok=True)
     xlsx_path = os.path.abspath("work/_queue_config.xlsx")
     res = subprocess.run(
@@ -222,13 +225,23 @@ def load_sheet_config():
     IDLE_TIMEOUT_MIN = _int_opt("idle_timeout_min", IDLE_TIMEOUT_MIN, min_val=0)
     if sheet_cfg.get("survival_intervals_min"):
         SURVIVAL_INTERVALS_RAW = sheet_cfg["survival_intervals_min"].strip()
+    raw_email_flag = sheet_cfg.get("email_notifications", "").strip().lower()
+    if raw_email_flag:
+        EMAIL_NOTIFICATIONS = raw_email_flag in ("true", "1", "yes", "on")
+    if EMAIL_NOTIFICATIONS:
+        if os.path.exists(EMAIL_DISABLED_MARKER):
+            os.remove(EMAIL_DISABLED_MARKER)
+    else:
+        with open(EMAIL_DISABLED_MARKER, "w", encoding="utf-8") as ef:
+            ef.write("FALSE\n")
 
     print(
         f"[CONFIG] Loaded from {QUEUE_SHEET_NAME}!Config -> "
         f"session={SESSION}, gpu={GPU_TYPE}, high_mem={HIGH_MEM}, "
         f"attached_timeout_sec={ATTACHED_TIMEOUT}, relay_handoff_sec={RELAY_HANDOFF_SEC}, "
         f"cell_timeout_sec={CELL_TIMEOUT}, snapshot_interval_sec={SNAPSHOT_INTERVAL_SEC}, "
-        f"sync_interval_sec={SYNC_INTERVAL_SEC}, probe_timeout_sec={PROBE_TIMEOUT_SEC}, idle_timeout_min={IDLE_TIMEOUT_MIN}",
+        f"sync_interval_sec={SYNC_INTERVAL_SEC}, probe_timeout_sec={PROBE_TIMEOUT_SEC}, "
+        f"idle_timeout_min={IDLE_TIMEOUT_MIN}, email_notifications={EMAIL_NOTIFICATIONS}",
         flush=True,
     )
 
@@ -427,8 +440,12 @@ def reap_untracked_colab_runtimes(force: bool = False) -> int:
     return stopped
 
 
+class ColabCapacityRefusedError(RuntimeError):
+    """Raised when Colab refuses a new VM due to dynamic concurrent session limits."""
+
+
 def provision_fresh_session(new_args: list[str]) -> None:
-    """Stop ONLY this session and allocate a fresh Colab VM. Only reaps `[?]` orphans if allocation is refused."""
+    """Stop ONLY this session and allocate a fresh Colab VM. Reaps `[?]` orphans and raises ColabCapacityRefusedError if still at capacity."""
     push_session_registry("BOOTING", f"Provisioning fresh {'CPU' if GPU_TYPE == 'NONE' else GPU_TYPE} runtime")
     run_colab("stop", "-s", SESSION, check=False, capture=True)
 
@@ -442,8 +459,15 @@ def provision_fresh_session(new_args: list[str]) -> None:
         time.sleep(10)
         reap_untracked_colab_runtimes(force=False)
         time.sleep(6)
-        run_colab(*new_args, check=True, capture=True)
-        return
+        res2 = run_colab(*new_args, check=False, capture=True)
+        if res2.returncode == 0:
+            return
+        combined2 = ((res2.stdout or "") + "\n" + (res2.stderr or "")).lower()
+        if "allocation refused" in combined2 or "precondition failed" in combined2:
+            raise ColabCapacityRefusedError(
+                "Colab concurrent session limit reached (Allocation refused / precondition failed) — auto-requeuing to PENDING"
+            )
+        raise RuntimeError(f"Command failed (exit {res2.returncode}): colab {' '.join(new_args)}")
 
     raise RuntimeError(f"Command failed (exit {res.returncode}): colab {' '.join(new_args)}")
 
@@ -565,12 +589,17 @@ def read_drive_run_status() -> dict:
 
 
 def send_job_event_email(status: str, folder: str, notebook: str, cells: str, run_id: str, reason: str = ""):
+    if not EMAIL_NOTIFICATIONS:
+        with open(NOTIFIED_MARKER, "w", encoding="utf-8") as mf:
+            mf.write(f"{run_id}:SUPPRESSED:{utc_now()}\n")
+        print(f"[NOTIFY] Suppressed (Config!email_notifications=FALSE) for {status} (session={SESSION}, run_id={run_id})", flush=True)
+        return False
     if not (NOTIFY_RELAY_URL and NOTIFY_RELAY_SECRET and NOTIFY_TO):
         return False
     now_iso = utc_now()
     project = (folder or "").strip("/").split("/")[-1] or ACTION
     std_status = standardize_email_status(status)
-    subject = f"[COLAB_JOB_EVENT] [{project}] {std_status}"
+    subject = f"[COLAB_JOB_EVENT] {std_status}"
     body = "\n".join([
         f"project: {project}",
         f"session_name: {SESSION}",
@@ -2119,7 +2148,7 @@ UPDATE_TRACKER = {{
 }}
 
 
-def _extract_latest_output_tail(nb, target_cell_idx=None, max_chars=500):
+def _extract_latest_output_tail(nb, target_cell_idx=None, max_chars=2500):
     try:
         code_cells = [c for c in nb.cells if c.cell_type == "code"]
         chosen = None
@@ -2171,7 +2200,7 @@ def _record_progress_update(update_event, updated_files=None, output_tail=None):
                 cleaned.append(fp)
         UPDATE_TRACKER["updated_files"] = cleaned[:30]
     if output_tail is not None:
-        UPDATE_TRACKER["last_output_tail"] = str(output_tail)[:500]
+        UPDATE_TRACKER["last_output_tail"] = str(output_tail)[:2500]
 
 
 def push_vm_session_registry(reg_state, reason="", idle_since=""):
@@ -2371,7 +2400,7 @@ def push_live_snapshot(nbformat_mod, nb, root, state="RUNNING", reason="", push_
         except Exception as e:
             log(f"[DRIVE SNAP WARN] {{e}}")
         uploaded = DRIVE.get_uploaded_files(limit=30)
-        tail = _extract_latest_output_tail(nb, target_cell_idx=target_cell_idx, max_chars=500)
+        tail = _extract_latest_output_tail(nb, target_cell_idx=target_cell_idx, max_chars=2500)
         _record_progress_update(update_event, updated_files=uploaded, output_tail=tail)
         write_and_push_status(state, reason)
 
@@ -2467,7 +2496,7 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [{{SESSION_NAME}}] [BOOT] Persistent-kernel VM worker v4.2.0 (hw={{CFG['hardware']}}, parallel-safe, live registry, 4-status email) started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [{{SESSION_NAME}}] [BOOT] Persistent-kernel VM worker v4.2.1 (hw={{CFG['hardware']}}, parallel-safe, live registry, 4-status email) started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
     set_local_worker_state("BUSY_EXECUTING")
@@ -2688,7 +2717,7 @@ def main():
                 except Exception as e:
                     log(f"[DRIVE FINAL PUSH WARN] {{e}}")
                 final_uploaded = DRIVE.get_uploaded_files(limit=30)
-                final_tail = _extract_latest_output_tail(nb, max_chars=500)
+                final_tail = _extract_latest_output_tail(nb, max_chars=2500)
                 _record_progress_update(final_state, updated_files=final_uploaded, output_tail=final_tail)
                 log(f"[FINISHED] state={{final_state}} reason={{final_reason}} (kernel stays warm)")
                 write_and_push_status(final_state, final_reason, reg_state="IDLE_WARM", idle_since=utc_now())
@@ -3074,7 +3103,15 @@ def main():
             new_args += ["--gpu", GPU_TYPE]
         if HIGH_MEM:
             new_args.append("--high-mem")
-        provision_fresh_session(new_args)
+        try:
+            provision_fresh_session(new_args)
+        except ColabCapacityRefusedError as cap_err:
+            print(f"[CAPACITY_WAIT] {cap_err}", flush=True)
+            push_host_status("CAPACITY_WAIT", str(cap_err))
+            publish_live_colab_backends()
+            with open(NOTIFIED_MARKER, "w", encoding="utf-8") as mf:
+                mf.write(f"{RUN_ID}:CAPACITY_WAIT:{utc_now()}\n")
+            return
         persist_sessions_now()
         publish_live_colab_backends()
         is_fresh_vm = True
