@@ -1,7 +1,7 @@
 """
-Universal Attached Colab Runner for GitHub Actions (v4.2.1 — Full Parallel Multi-Session Orchestration + Live Sessions Registry + Targeted Mid-Cell ABORT_BATCH + True SAVE_AND_KILL VM Stop + Hardware-Mismatch Guard + Standardized 4-Status Email Subjects).
+Universal Attached Colab Runner for GitHub Actions (v4.2.2 — Full Parallel Multi-Session Orchestration + Live Sessions Registry + Targeted Mid-Cell ABORT_BATCH + True SAVE_AND_KILL VM Stop + Hardware-Mismatch Guard + Standardized 4-Status Email Subjects).
 
-Upgrades in v4.2.1 over v4.0.0:
+Upgrades in v4.2.2 over v4.0.0:
 - Live Sessions Registry for Google Sheet `Sessions` tab:
   - Writes per-session live metadata to `gdrive:_colab_runner/session_registry/<session_slug>.json`
     (`session_name`, `gpu`, `high_mem`, `state` = BOOTING/RUNNING/IDLE_WARM/ABORTING/STOPPED/FAILED,
@@ -250,10 +250,17 @@ def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def run_colab(*args, check=True, capture=False):
+def run_colab(*args, check=True, capture=False, timeout=180):
     cmd = ["colab", "--config", CONFIG_PATH, "--auth=adc", *args]
     print(f"\n>>> {' '.join(cmd)}", flush=True)
-    res = subprocess.run(cmd, check=False, capture_output=capture, text=capture)
+    try:
+        res = subprocess.run(cmd, check=False, capture_output=capture, text=capture, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        msg = f"Command timed out after {timeout}s: {' '.join(cmd)}"
+        print(f"[TIMEOUT] {msg}", flush=True)
+        if check:
+            raise RuntimeError(msg) from exc
+        return subprocess.CompletedProcess(cmd, 124, stdout=getattr(exc, "stdout", "") or "", stderr=msg)
     if capture and res.stdout:
         print(res.stdout.strip(), flush=True)
     if capture and res.stderr:
@@ -588,8 +595,34 @@ def read_drive_run_status() -> dict:
     return {}
 
 
+_LAST_EMAIL_FLAG_CHECK = 0.0
+
+
+def _refresh_email_notifications_live() -> bool:
+    global EMAIL_NOTIFICATIONS, _LAST_EMAIL_FLAG_CHECK
+    now = time.time()
+    if now - _LAST_EMAIL_FLAG_CHECK < 30.0:
+        return EMAIL_NOTIFICATIONS
+    _LAST_EMAIL_FLAG_CHECK = now
+    try:
+        xlsx = os.path.abspath("work/_queue_config_live.xlsx")
+        res = subprocess.run(
+            ["rclone", "copyto", "gdrive:Colab_Job_Queue.xlsx", xlsx],
+            check=False,
+            capture_output=True,
+            timeout=25,
+        )
+        if res.returncode == 0 and os.path.exists(xlsx):
+            cfg = _parse_config_tab_from_xlsx(xlsx)
+            if "email_notifications" in cfg:
+                EMAIL_NOTIFICATIONS = str(cfg["email_notifications"]).strip().lower() in ("true", "1", "yes", "on")
+    except Exception:
+        pass
+    return EMAIL_NOTIFICATIONS
+
+
 def send_job_event_email(status: str, folder: str, notebook: str, cells: str, run_id: str, reason: str = ""):
-    if not EMAIL_NOTIFICATIONS:
+    if not _refresh_email_notifications_live():
         with open(NOTIFIED_MARKER, "w", encoding="utf-8") as mf:
             mf.write(f"{run_id}:SUPPRESSED:{utc_now()}\n")
         print(f"[NOTIFY] Suppressed (Config!email_notifications=FALSE) for {status} (session={SESSION}, run_id={run_id})", flush=True)
@@ -2496,7 +2529,7 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     with open(LOG_FILE, "w", encoding="utf-8") as lf:
-        lf.write(f"[{{utc_now()}}] [{{SESSION_NAME}}] [BOOT] Persistent-kernel VM worker v4.2.1 (hw={{CFG['hardware']}}, parallel-safe, live registry, 4-status email) started (run_id={{CFG['run_id']}})\\n")
+        lf.write(f"[{{utc_now()}}] [{{SESSION_NAME}}] [BOOT] Persistent-kernel VM worker v4.2.2 (hw={{CFG['hardware']}}, parallel-safe, live registry, 4-status email) started (run_id={{CFG['run_id']}})\\n")
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
     set_local_worker_state("BUSY_EXECUTING")
@@ -2954,7 +2987,7 @@ print('[SAVE_AND_KILL PUSH DONE]', flush=True)
 """
     with open(script_path, "w", encoding="utf-8") as f:
         f.write(body)
-    run_colab("exec", "-s", SESSION, "--timeout", "600", "-f", script_path, check=False)
+    run_colab("exec", "-s", SESSION, "--timeout", "600", "-f", script_path, check=False, timeout=660)
 
 
 def main():
@@ -3156,22 +3189,30 @@ def main():
     with open(vm_exec_path, "w", encoding="utf-8") as f:
         f.write(build_vm_exec_script(selected_cells, is_fresh_vm=is_fresh_vm, reset_kernel=reset_kernel))
 
-    upload_gdrive_oauth_to_vm(include_client=True)
-    run_colab("upload", "-s", SESSION, nb_run, "/tmp/_run.ipynb")
-    run_colab("upload", "-s", SESSION, vm_exec_path, "/tmp/_vm_exec.py")
+    try:
+        upload_gdrive_oauth_to_vm(include_client=True)
+        run_colab("upload", "-s", SESSION, nb_run, "/tmp/_run.ipynb", timeout=120)
+        run_colab("upload", "-s", SESSION, vm_exec_path, "/tmp/_vm_exec.py", timeout=120)
 
-    launcher_py = os.path.abspath("work/_start_worker.py")
-    with open(launcher_py, "w", encoding="utf-8") as f:
-        f.write(
-            "import os, subprocess, sys\n"
-            "for p in ('/tmp/job_result.json', '/tmp/relay_ack.txt', '/tmp/vm_watch_offset.txt'):\n"
-            "    if os.path.exists(p): os.remove(p)\n"
-            "p = subprocess.Popen([sys.executable, '-u', '/tmp/_vm_exec.py'], "
-            "stdout=open('/tmp/vm_exec_boot.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
-            "open('/tmp/colab_job.pid', 'w').write(str(p.pid))\n"
-            "print(f'[WORKER_STARTED] pid={p.pid}', flush=True)\n"
-        )
-    run_colab("exec", "-s", SESSION, "--timeout", "60", "-f", launcher_py, check=True)
+        launcher_py = os.path.abspath("work/_start_worker.py")
+        with open(launcher_py, "w", encoding="utf-8") as f:
+            f.write(
+                "import os, subprocess, sys\n"
+                "for p in ('/tmp/job_result.json', '/tmp/relay_ack.txt', '/tmp/vm_watch_offset.txt'):\n"
+                "    if os.path.exists(p): os.remove(p)\n"
+                "p = subprocess.Popen([sys.executable, '-u', '/tmp/_vm_exec.py'], "
+                "stdout=open('/tmp/vm_exec_boot.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
+                "open('/tmp/colab_job.pid', 'w').write(str(p.pid))\n"
+                "print(f'[WORKER_STARTED] pid={p.pid}', flush=True)\n"
+            )
+        run_colab("exec", "-s", SESSION, "--timeout", "60", "-f", launcher_py, check=True, timeout=120)
+    except Exception as boot_err:
+        print(f"[BOOT ABORT] Upload/launch failed on '{SESSION}': {boot_err}", flush=True)
+        if is_fresh_vm:
+            print(f"[BOOT CLEANUP] Immediately releasing freshly provisioned VM '{SESSION}' to prevent idle CU burn...", flush=True)
+            stop_and_deregister_session(f"Boot/upload failed: {str(boot_err)[:200]}")
+        push_host_status("FAILED", f"Boot/upload failed: {str(boot_err)[:300]}")
+        raise
     attach_and_relay(hop=1, handoff_sec=RELAY_HANDOFF_SEC)
 
 
