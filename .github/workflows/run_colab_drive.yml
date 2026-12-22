@@ -19,7 +19,7 @@ on:
           - LIST_SESSIONS
           - REAP_ORPHANS
       session_name:
-        description: "Persistent Colab session name (e.g., colab_t4, colab_cpu_1, colab_cpu_2, colab_cpu_3)"
+        description: "Persistent Colab session name (e.g., colab_t4, colab_cpu_1..5, or custom name)"
         required: false
         default: "colab_t4"
         type: string
@@ -39,7 +39,7 @@ on:
         default: "all"
         type: string
       gpu:
-        description: "Colab accelerator (none/CPU, T4, G4, A100, or H100 — no L4/TPU)"
+        description: "Colab accelerator (none/CPU, T4, L4, G4, A100, or H100 — no TPU)"
         required: false
         default: "none"
         type: choice
@@ -47,6 +47,7 @@ on:
           - none
           - CPU
           - T4
+          - L4
           - G4
           - A100
           - H100
@@ -199,9 +200,9 @@ jobs:
           CELL_TIMEOUT: ${{ inputs.timeout }}
           SYNC_SUBFOLDERS: ${{ inputs.sync_subfolders }}
           SYNC_INTERVAL_SEC: ${{ inputs.sync_interval_sec }}
-          SNAPSHOT_INTERVAL_SEC: "120"
+          SNAPSHOT_INTERVAL_SEC: "60"
           RUN_ID: ${{ inputs.run_id }}
-          IDLE_TIMEOUT_MIN: "45"
+          IDLE_TIMEOUT_MIN: "20"
           NOTIFY_RELAY_URL: ${{ secrets.NOTIFY_RELAY_URL }}
           NOTIFY_RELAY_SECRET: ${{ secrets.NOTIFY_RELAY_SECRET }}
           NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
